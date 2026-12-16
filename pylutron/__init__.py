@@ -992,16 +992,19 @@ class HVAC(LutronEntity):
         self._temp_units = "F" if temp_units == 1 else "C"
         self._heat_cool_delta = heat_cool_delta if heat_cool_delta else 3
         self._operating_modes = [
-          '_'.join(item.strip().split()).upper() 
+          '_'.join(item.strip().split()).upper()
           for item in avail_op_modes.split(',')
+          if item.strip()
         ]
         self._fan_modes = [
-          '_'.join(item.strip().split()).upper() 
+          '_'.join(item.strip().split()).upper()
           for item in avail_fan_modes.split(',')
+          if item.strip()
         ]
         self._avail_misc_features = [
-          '_'.join(item.strip().split()).upper() 
+          '_'.join(item.strip().split()).upper()
           for item in avail_misc_features.split(',')
+          if item.strip()
         ]
         self._eco_mode = False
         self._min_temp_cool = min_temp_cool
@@ -1036,6 +1039,41 @@ class HVAC(LutronEntity):
     def avail_misc_features(self) -> List[str]:
         """The available miscellaneous features"""
         return self._avail_misc_features
+
+    @property
+    def avail_operating_modes(self) -> List[str]:
+        """The operating modes available on this device"""
+        return self._operating_modes
+
+    @property
+    def avail_fan_modes(self) -> List[str]:
+        """The fan modes available on this device"""
+        return self._fan_modes
+
+    @property
+    def temp_units(self) -> str:
+        """The temperature units used by this device, 'F' or 'C'"""
+        return self._temp_units
+
+    @property
+    def min_temp_cool(self) -> str:
+        """The minimum cool setpoint, as reported by the device"""
+        return self._min_temp_cool
+
+    @property
+    def max_temp_cool(self) -> str:
+        """The maximum cool setpoint, as reported by the device"""
+        return self._max_temp_cool
+
+    @property
+    def min_temp_heat(self) -> str:
+        """The minimum heat setpoint, as reported by the device"""
+        return self._min_temp_heat
+
+    @property
+    def max_temp_heat(self) -> str:
+        """The maximum heat setpoint, as reported by the device"""
+        return self._max_temp_heat
     
     @property
     def heat_cool_delta(self) -> Union[str, int]:
