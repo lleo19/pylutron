@@ -1069,6 +1069,11 @@ class Blind(_MotorizedOutput):
   slats: action 9 sets (or queries, with the OP_QUERY operator) the tilt
   level, actions 11 and 12 start raising or lowering the tilt, and action
   13 stops any in-progress tilt motion.
+
+  Blinds honor the standard OUTPUT zone level action (action 1), so
+  `set_level` / `level` work as usual. The zone flash action (action 5)
+  is not applicable to blinds and raises AttributeError; `is_dimmable`
+  is always False.
   """
   _ACTION_TILT = 9
   _ACTION_START_RAISE_TILT = 11
@@ -1133,6 +1138,17 @@ class Blind(_MotorizedOutput):
     """Stops any in-progress raising or lowering of the tilt."""
     self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
         Blind._ACTION_STOP_TILT)
+
+  @property
+  def is_dimmable(self) -> bool:
+    """Always False: dimming is not a meaningful concept for a blind."""
+    return False
+
+  def flash(self, fade_time_seconds: Optional[float] = None) -> None:
+    """Raises AttributeError: the zone flash action (action 5) is not
+    applicable to venetian blinds and is ignored by the hardware."""
+    raise AttributeError(
+        "Blind does not support flash; action 5 is not applicable to blinds.")
 
   def handle_update(self, args: List[str]) -> bool:
     """Handles an event update for this object, e.g. a tilt level change."""
