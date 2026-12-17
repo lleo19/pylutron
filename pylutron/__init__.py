@@ -501,6 +501,10 @@ class LutronXmlDbParser(object):
       return Shade(self._lutron, name, watts, output_type, integration_id, uuid)
     if output_type == 'MOTOR':
       return Motor(self._lutron, name, watts, output_type, integration_id, uuid)
+    if output_type in ('VENETIAN_BLIND', 'VENETIATIAN_BLIND'):
+      # Some controllers report the venetian blind type with the misspelling
+      # VENETIATIAN_BLIND; accept both spellings.
+      return Blind(self._lutron, name, watts, output_type, integration_id, uuid)
     return Output(self._lutron, name, watts, output_type, integration_id, uuid)
 
   def _parse_keypad(self, keypad_xml: ET.Element, device_group: ET.Element) -> Keypad:
@@ -1056,6 +1060,93 @@ class Motor(_MotorizedOutput):
     """
     raise AttributeError(
         "Motor does not support set_level; use start_raise, start_lower, or stop instead.")
+
+
+class Blind(_MotorizedOutput):
+  """Output entity for venetian blinds (OutputType=VENETIAN_BLIND) in the
+  Lutron universe.
+
+  Blinds support the continuous raise/lower/stop position actions inherited
+  from `_MotorizedOutput`, plus a separate set of tilt actions for the
+  slats: action 9 sets (or queries, with the OP_QUERY operator) the tilt
+  level, actions 11 and 12 start raising or lowering the tilt, and action
+  13 stops any in-progress tilt motion.
+  """
+  _ACTION_TILT = 9
+  _ACTION_START_RAISE_TILT = 11
+  _ACTION_START_LOWER_TILT = 12
+  _ACTION_STOP_TILT = 13
+
+  class Event(LutronEvent):
+    """Blind events that can be generated.
+
+    TILT_CHANGED: The blind's tilt level has changed.
+        Params:
+          tilt: new tilt level (float)
+    """
+    TILT_CHANGED = 1
+
+  def __init__(self, lutron: Lutron, name: str, watts: int, output_type: str, integration_id: int, uuid: str) -> None:
+    """Initializes the Blind."""
+    super(Blind, self).__init__(lutron, name, watts, output_type, integration_id, uuid)
+    self._tilt = 0.0
+    self._tilt_waiters = _RequestHelper()
+
+  def _do_query_tilt(self) -> None:
+    """Helper to perform the actual query of the blind's current tilt level."""
+    self._lutron.send(Lutron.OP_QUERY, Output._CMD_TYPE, self._integration_id,
+        Blind._ACTION_TILT)
+
+  def last_tilt(self) -> float:
+    """Returns last cached value of the tilt level, no query is performed."""
+    return self._tilt
+
+  @property
+  def tilt(self) -> float:
+    """Returns the current tilt level by querying the remote controller."""
+    ev = self._tilt_waiters.request(self._do_query_tilt)
+    ev.wait(1.0)
+    return self._tilt
+
+  @tilt.setter
+  def tilt(self, new_tilt: float) -> None:
+    """Sets the new tilt level."""
+    self.set_tilt(new_tilt)
+
+  def set_tilt(self, new_tilt: float) -> None:
+    """Sets the new tilt level."""
+    if self._tilt == new_tilt:
+      return
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Blind._ACTION_TILT, "%.2f" % new_tilt)
+    self._tilt = new_tilt
+
+  def start_raise_tilt(self) -> None:
+    """Starts continuously raising the tilt until a stop command is received."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Blind._ACTION_START_RAISE_TILT)
+
+  def start_lower_tilt(self) -> None:
+    """Starts continuously lowering the tilt until a stop command is received."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Blind._ACTION_START_LOWER_TILT)
+
+  def stop_tilt(self) -> None:
+    """Stops any in-progress raising or lowering of the tilt."""
+    self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
+        Blind._ACTION_STOP_TILT)
+
+  def handle_update(self, args: List[str]) -> bool:
+    """Handles an event update for this object, e.g. a tilt level change."""
+    if len(args) >= 2 and int(args[0]) == Blind._ACTION_TILT:
+      tilt = float(args[1])
+      _LOGGER.debug("Updating %d(%s): tilt=%f" % (
+          self._integration_id, self._name, tilt))
+      self._tilt = tilt
+      self._tilt_waiters.notify()
+      self._dispatch_event(Blind.Event.TILT_CHANGED, {'tilt': self._tilt})
+      return True
+    return super(Blind, self).handle_update(args)
 
 
 class KeypadComponent(LutronEntity):
