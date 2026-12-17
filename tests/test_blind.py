@@ -15,7 +15,6 @@ VENETIAN_BLINDS_XML = """
                 <Area Name="Bedroom" IntegrationID="1">
                     <Outputs>
                         <Output Name="Venetian" IntegrationID="20" OutputType="VENETIAN_BLIND" Wattage="0" UUID="3001" />
-                        <Output Name="Venetian Typo" IntegrationID="21" OutputType="VENETIATIAN_BLIND" Wattage="0" UUID="3002" />
                     </Outputs>
                 </Area>
             </Areas>
@@ -110,16 +109,6 @@ class TestBlindParser(unittest.TestCase):
         self.assertIsInstance(blind, Blind)
         self.assertNotIsInstance(blind, (Motor, Shade))
         self.assertEqual(blind.type, 'VENETIAN_BLIND')
-
-    def test_parse_misspelled_venetian_blind_output(self) -> None:
-        parser = LutronXmlDbParser(self.lutron, VENETIAN_BLINDS_XML)
-        parser.parse()
-        area = parser.areas[0]
-
-        outputs_by_id = {o.id: o for o in area.outputs}
-        blind = outputs_by_id[21]
-        self.assertIsInstance(blind, Blind)
-        self.assertEqual(blind.type, 'VENETIATIAN_BLIND')
 
 
 if __name__ == '__main__':

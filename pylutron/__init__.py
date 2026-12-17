@@ -501,9 +501,7 @@ class LutronXmlDbParser(object):
       return Shade(self._lutron, name, watts, output_type, integration_id, uuid)
     if output_type == 'MOTOR':
       return Motor(self._lutron, name, watts, output_type, integration_id, uuid)
-    if output_type in ('VENETIAN_BLIND', 'VENETIATIAN_BLIND'):
-      # Some controllers report the venetian blind type with the misspelling
-      # VENETIATIAN_BLIND; accept both spellings.
+    if output_type == 'VENETIAN_BLIND':
       return Blind(self._lutron, name, watts, output_type, integration_id, uuid)
     return Output(self._lutron, name, watts, output_type, integration_id, uuid)
 
