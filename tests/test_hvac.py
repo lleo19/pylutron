@@ -1,4 +1,5 @@
 import unittest
+from typing import Any
 from pylutron import HVAC, Lutron, LutronXmlDbParser
 
 HVAC_XML = """
@@ -132,6 +133,119 @@ class TestHVACUpdates(unittest.TestCase):
         self.assertEqual(op, Lutron.OP_EXECUTE)
         self.assertEqual(mode, HVAC.FanModes.LOW.value)
         self.assertEqual(self.hvac.last_fan_mode(), 'LOW')
+
+    def test_eco_offset_event(self) -> None:
+        self.hvac.handle_update(['6', '5'])
+        self.assertEqual(self.hvac.last_eco_offset(), 5.0)
+        self.assertEqual(self.events[-1][0], HVAC.Event.ECO_OFFSET)
+        self.assertEqual(self.events[-1][1]['eco_offset'], 5.0)
+
+    def test_sensor_status_event(self) -> None:
+        # SensorStatus.MISSING_SENSOR == 2
+        self.hvac.handle_update(['8', '2'])
+        self.assertEqual(self.hvac.last_sensor_status(), 'MISSING_SENSOR')
+        self.assertEqual(self.events[-1][0], HVAC.Event.SENSOR_STATUS)
+
+    def test_system_mode_event(self) -> None:
+        # SystemMode.AWAY == 2
+        self.hvac.handle_update(['11', '2'])
+        self.assertEqual(self.hvac.last_system_mode(), 'AWAY')
+        self.assertEqual(self.events[-1][0], HVAC.Event.SYSTEM_MODE)
+
+    def test_emergency_heat_events(self) -> None:
+        # 1 = Not Available, 2 = Available
+        self.hvac.handle_update(['13', '2'])
+        self.assertTrue(self.hvac.last_emergency_heat_available())
+        self.assertEqual(
+            self.events[-1][0], HVAC.Event.EMERGENCY_HEAT_AVAILABLE)
+        self.hvac.handle_update(['13', '1'])
+        self.assertFalse(self.hvac.last_emergency_heat_available())
+
+    def test_setpoints_f_no_eco_event(self) -> None:
+        self.hvac.handle_update(['12', '65', '72'])
+        self.assertEqual(self.hvac.last_setpoint_heat_f_no_eco(), 65.0)
+        self.assertEqual(self.hvac.last_setpoint_cool_f_no_eco(), 72.0)
+        self.assertEqual(
+            self.events[-1][0], HVAC.Event.TEMP_SETPOINTS_F_NO_ECO)
+
+    def test_setpoints_f_event_payload_includes_heat(self) -> None:
+        self.hvac.handle_update(['2', '65', '72'])
+        self.assertEqual(self.events[-1][0], HVAC.Event.TEMP_SETPOINTS_F)
+        self.assertEqual(self.events[-1][1]['setpoint_heat_f'], 65.0)
+        self.assertEqual(self.events[-1][1]['setpoint_cool_f'], 72.0)
+
+    def test_schedule_event_and_day_assignment(self) -> None:
+        # ~HVAC,42,9,1,2,08,00,65,78
+        self.hvac.handle_update(['9', '1', '2', '08', '00', '65', '78'])
+        self.assertEqual(self.hvac.last_schedule_event(1, 2),
+                         {'hour': 8, 'minute': 0,
+                          'setpoint_heat': 65.0, 'setpoint_cool': 78.0})
+        self.assertEqual(self.events[-1][0], HVAC.Event.SCHEDULE_EVENT)
+        # ~HVAC,42,10,1,06 -> Monday and Tuesday active
+        self.hvac.handle_update(['10', '1', '06'])
+        self.assertEqual(self.hvac.last_schedule_day_assignment(1), 6)
+        self.assertEqual(
+            self.events[-1][0], HVAC.Event.SCHEDULE_DAY_ASSIGNMENT)
+        self.assertIsNone(self.hvac.last_schedule_event(1, 3))
+        self.assertIsNone(self.hvac.last_schedule_day_assignment(2))
+
+    def test_eco_offset_property_queries_controller(self) -> None:
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if args[0] == str(HVAC.Event.ECO_OFFSET.value):
+                self.hvac.handle_update([args[0], '5'])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.eco_offset, 5.0)
+        self.assertEqual(self.sent[0],
+                         (Lutron.OP_QUERY, HVAC._CMD_TYPE, 42, '6'))
+
+    def test_get_schedule_event_queries_controller(self) -> None:
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if args[0] == str(HVAC.Event.SCHEDULE_EVENT.value):
+                self.hvac.handle_update(
+                    ['9', '1', '2', '08', '00', '65', '78'])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.get_schedule_event(1, 2),
+                         {'hour': 8, 'minute': 0,
+                          'setpoint_heat': 65.0, 'setpoint_cool': 78.0})
+        self.assertEqual(self.sent[0],
+                         (Lutron.OP_QUERY, HVAC._CMD_TYPE, 42, '9', '1', '2'))
+
+    def test_get_schedule_day_assignment_queries_controller(self) -> None:
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if args[0] == str(HVAC.Event.SCHEDULE_DAY_ASSIGNMENT.value):
+                self.hvac.handle_update(['10', '1', '06'])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.get_schedule_day_assignment(1), 6)
+        self.assertEqual(self.sent[0],
+                         (Lutron.OP_QUERY, HVAC._CMD_TYPE, 42, '10', '1'))
+
+    def test_get_only_properties_query_controller(self) -> None:
+        responses = {
+            str(HVAC.Event.SENSOR_STATUS.value): ['8', '1'],
+            str(HVAC.Event.SYSTEM_MODE.value): ['11', '3'],
+            str(HVAC.Event.EMERGENCY_HEAT_AVAILABLE.value): ['13', '2'],
+            str(HVAC.Event.TEMP_SETPOINTS_F_NO_ECO.value): ['12', '65', '72'],
+        }
+
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if args[0] in responses:
+                self.hvac.handle_update(responses[args[0]])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.sensor_status, 'ALL_SENSORS_ACTIVE')
+        self.assertEqual(self.hvac.system_mode, 'GREEN')
+        self.assertTrue(self.hvac.emergency_heat_available)
+        self.assertEqual(self.hvac.setpoint_heat_f_no_eco, 65.0)
+        self.assertEqual(self.hvac.setpoint_cool_f_no_eco, 72.0)
+        self.assertEqual([args[3] for args in self.sent],
+                         ['8', '11', '13', '12', '12'])
 
 
 if __name__ == '__main__':
