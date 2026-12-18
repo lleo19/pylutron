@@ -97,10 +97,9 @@ class TestBlind(unittest.TestCase):
     def test_blind_is_not_dimmable(self) -> None:
         self.assertFalse(self.blind.is_dimmable)
 
-    def test_flash_raises_attribute_error(self) -> None:
-        with self.assertRaises(AttributeError):
-            self.blind.flash()
-        self.send.assert_not_called()
+    def test_flash_is_supported(self) -> None:
+        self.blind.flash()
+        self.send.assert_called_with('#OUTPUT,20,5')
 
     def test_set_level_is_supported(self) -> None:
         self.blind.set_level(75.0)

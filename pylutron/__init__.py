@@ -994,7 +994,7 @@ class Output(LutronEntity):
   @property
   def is_dimmable(self) -> bool:
     """Returns a boolean of whether or not the output is dimmable."""
-    return self.type not in ('NON_DIM', 'NON_DIM_INC', 'NON_DIM_ELV', 'EXHAUST_FAN_TYPE', 'RELAY_LIGHTING', 'SWITCHED_MOTOR', 'MOTOR') and not self.type.startswith('CCO_')
+    return self.type not in ('NON_DIM', 'NON_DIM_INC', 'NON_DIM_ELV', 'EXHAUST_FAN_TYPE', 'RELAY_LIGHTING', 'SWITCHED_MOTOR', 'MOTOR', 'VENETIAN_BLIND') and not self.type.startswith('CCO_')
 
 
 class _MotorizedOutput(Output):
@@ -1071,9 +1071,8 @@ class Blind(_MotorizedOutput):
   13 stops any in-progress tilt motion.
 
   Blinds honor the standard OUTPUT zone level action (action 1), so
-  `set_level` / `level` work as usual. The zone flash action (action 5)
-  is not applicable to blinds and raises AttributeError; `is_dimmable`
-  is always False.
+  `set_level` / `level` work as usual, and the zone flash action
+  (action 5) is handled gracefully by the hardware.
   """
   _ACTION_TILT = 9
   _ACTION_START_RAISE_TILT = 11
@@ -1138,17 +1137,6 @@ class Blind(_MotorizedOutput):
     """Stops any in-progress raising or lowering of the tilt."""
     self._lutron.send(Lutron.OP_EXECUTE, Output._CMD_TYPE, self._integration_id,
         Blind._ACTION_STOP_TILT)
-
-  @property
-  def is_dimmable(self) -> bool:
-    """Always False: dimming is not a meaningful concept for a blind."""
-    return False
-
-  def flash(self, fade_time_seconds: Optional[float] = None) -> None:
-    """Raises AttributeError: the zone flash action (action 5) is not
-    applicable to venetian blinds and is ignored by the hardware."""
-    raise AttributeError(
-        "Blind does not support flash; action 5 is not applicable to blinds.")
 
   def handle_update(self, args: List[str]) -> bool:
     """Handles an event update for this object, e.g. a tilt level change."""
