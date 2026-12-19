@@ -1,5 +1,5 @@
 from typing import Iterable
-from . import Area, Output, Keypad, MotionSensor
+from . import Area, Output, Keypad, MotionSensor, Timeclock
 
 def print_all_devices(areas: Iterable[Area]) -> None:
     """Prints all detected devices and their attributes from the given areas."""
@@ -27,4 +27,14 @@ def print_all_devices(areas: Iterable[Area]) -> None:
             print(f"    XML Type:       MOTION_SENSOR")
             print(f"    Pylutron Class: {sensor.__class__.__name__}")
         
+        print("-" * 20)
+
+def print_timeclocks(timeclocks: Iterable[Timeclock]) -> None:
+    """Prints all detected timeclocks and their events."""
+    for timeclock in timeclocks:
+        print(f"Timeclock: {timeclock.name} (Integration ID: {timeclock.id})")
+        for event in timeclock.events:
+            when = event.get('time') or event.get('variable_event') or "?"
+            print(f"  - Event #{event.get('event_number')}: {event.get('name')} @ {when}"
+                  f" ({event.get('type')}) days: {event.get('days')}")
         print("-" * 20)
