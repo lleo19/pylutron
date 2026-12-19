@@ -6,7 +6,7 @@ import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from pylutron import Lutron, LutronXmlDbParser
-from pylutron.debug import print_all_devices
+from pylutron.debug import print_all_devices, print_timeclocks
 
 def debug_xml(xml_file: str) -> None:
     if not os.path.exists(xml_file):
@@ -28,6 +28,7 @@ def debug_xml(xml_file: str) -> None:
     print("=" * 40)
 
     print_all_devices(parser.areas)
+    print_timeclocks(parser.timeclocks)
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
