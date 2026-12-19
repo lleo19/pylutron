@@ -380,6 +380,7 @@ class LutronXmlDbParser(object):
     self._lutron = lutron
     self._xml_db_str = xml_db_str
     self.areas: List[Area] = []
+    self.timeclocks: List[Timeclock] = []
     self._occupancy_groups: Dict[str, OccupancyGroup] = {}
     self.project_name: Optional[str] = None
 
@@ -416,6 +417,13 @@ class LutronXmlDbParser(object):
           self._occupancy_groups[group.group_number] = group
         else:
           _LOGGER.warning("Occupancy Group has no number.  XML: %s", group_xml)
+
+    # Timeclocks are the repeater's internal schedules. They are defined
+    # outside of the areas in the XML, similar to occupancy groups.
+    timeclocks_xml = root.find('Timeclocks')
+    if timeclocks_xml is not None:
+      for timeclock_xml in timeclocks_xml.iter('Timeclock'):
+        self.timeclocks.append(self._parse_timeclock(timeclock_xml))
 
     # First area is useless, it's the top-level project area that defines the
     # "house". It contains the real nested Areas tree, which is the one we want.
@@ -585,6 +593,32 @@ class LutronXmlDbParser(object):
                           group_number=group_xml.get('OccupancyGroupNumber') or "",
                           uuid=group_xml.get('UUID') or "")
 
+  def _parse_timeclock(self, timeclock_xml: ET.Element) -> Timeclock:
+    """Parses a Timeclock object, which holds the repeater's internal
+    schedule (named events that drive outputs and occupancy sensors)."""
+    timeclock = Timeclock(self._lutron,
+                          name=timeclock_xml.get('Name') or "Unknown Timeclock",
+                          integration_id=int(timeclock_xml.get('IntegrationID') or 0),
+                          uuid=timeclock_xml.get('UUID') or "")
+    events_xml = timeclock_xml.find('TimeClockEvents')
+    if events_xml is not None:
+      for event_xml in events_xml:
+        if event_xml.tag != 'TimeClockEvent':
+          continue
+        timeclock.add_event(self._parse_timeclock_event(event_xml))
+    return timeclock
+
+  def _parse_timeclock_event(self, event_xml: ET.Element) -> TimeclockEvent:
+    """Parses a single event within a timeclock."""
+    return TimeclockEvent(name=event_xml.get('Name') or "Unknown Event",
+                          event_number=int(event_xml.get('EventNumber') or 0),
+                          event_type=event_xml.get('Type') or "",
+                          time=event_xml.get('Time') or "",
+                          variable_event=event_xml.get('VariableEvent') or "",
+                          days=event_xml.get('Days') or "",
+                          mode=event_xml.get('Mode') or "",
+                          uuid=event_xml.get('UUID') or "")
+
 class Lutron(object):
   """Main Lutron Controller class.
 
@@ -609,12 +643,19 @@ class Lutron(object):
     self._ids: Dict[str, Dict[int, LutronEntity]] = {}
     self._legacy_subscribers: Dict[LutronEntity, Callable[[LutronEntity], None]] = {}
     self._areas: List[Area] = []
+    self._timeclocks: List[Timeclock] = []
     self._guid = ""
 
   @property
   def areas(self) -> List[Area]:
     """Return the areas that were discovered for this Lutron controller."""
     return self._areas
+
+  @property
+  def timeclocks(self) -> List[Timeclock]:
+    """Return the timeclocks (internal repeater schedules) that were
+    discovered for this Lutron controller."""
+    return self._timeclocks
 
   def set_guid(self, guid: str) -> None:
     self._guid = guid
@@ -737,10 +778,11 @@ class Lutron(object):
     parser = LutronXmlDbParser(lutron=self, xml_db_str=xml_db)
     assert(parser.parse())     # throw our own exception
     self._areas = parser.areas
+    self._timeclocks = parser.timeclocks
     self._name = parser.project_name or ""
 
-    _LOGGER.info('Found Lutron project: %s, %d areas' % (
-        self._name, len(self.areas)))
+    _LOGGER.info('Found Lutron project: %s, %d areas, %d timeclocks' % (
+        self._name, len(self.areas), len(self._timeclocks)))
 
     if cache_path and loaded_from == 'repeater':
       with open(cache_path, 'wb') as f:
@@ -1556,6 +1598,199 @@ class OccupancyGroup(LutronEntity):
       self._state = OccupancyGroup.State.UNKNOWN
     self._query_waiters.notify()
     self._dispatch_event(cast(LutronEvent, OccupancyGroup.Event.OCCUPANCY), {'state': self._state})
+    return True
+
+
+class TimeclockEvent(object):
+  """A single named event in a Lutron timeclock.
+
+  The timeclock is the repeater's internal schedule. Events can be triggered
+  on demand by name via `execute` (TIMECLOCK action 5, "Execute Indexed
+  Event") or enabled/disabled via `set_enabled` (TIMECLOCK action 6).
+
+  NOTE: The event number used on the wire corresponds to the EventNumber
+  attribute in the repeater's XML database. Event numbers are project
+  dependent and can shift if events are added/removed/reordered in the
+  repeater program; always look events up by name rather than hard-coding
+  numbers.
+  """
+
+  def __init__(self,
+               name: str,
+               event_number: int,
+               event_type: str = "",
+               time: str = "",
+               variable_event: str = "",
+               days: str = "",
+               mode: str = "",
+               uuid: str = "") -> None:
+    self._name = name
+    self._event_number = event_number
+    self._event_type = event_type
+    self._time = time
+    self._variable_event = variable_event
+    self._days = days
+    self._mode = mode
+    self._uuid = uuid
+    self._timeclock: Optional[Timeclock] = None
+
+  def __str__(self) -> str:
+    when = self._time or self._variable_event or "?"
+    return 'TimeclockEvent name: "%s" number: %d when: "%s"' % (
+        self._name, self._event_number, when)
+
+  def __repr__(self) -> str:
+    return str({'name': self._name, 'event_number': self._event_number,
+                'type': self._event_type, 'time': self._time,
+                'variable_event': self._variable_event})
+
+  @property
+  def name(self) -> str:
+    """The event name as programmed in the repeater."""
+    return self._name
+
+  @property
+  def event_number(self) -> int:
+    """The event's index in the timeclock, 1-based, as used by the
+    TIMECLOCK protocol commands."""
+    return self._event_number
+
+  @property
+  def event_type(self) -> str:
+    """Fixed, Variable, or VariableOffset (empty if unknown)."""
+    return self._event_type
+
+  @property
+  def time(self) -> str:
+    """The scheduled time, e.g. '07:30'. Empty for Variable events."""
+    return self._time
+
+  @property
+  def variable_event(self) -> str:
+    """The astronomical event this event is keyed to (e.g. 'Sunset').
+    Empty for Fixed events."""
+    return self._variable_event
+
+  @property
+  def days(self) -> str:
+    """Comma-separated list of scheduled days."""
+    return self._days
+
+  @property
+  def mode(self) -> str:
+    """Comma-separated list of timeclock modes this event is active in."""
+    return self._mode
+
+  @property
+  def uuid(self) -> str:
+    return self._uuid
+
+  def execute(self) -> None:
+    """Triggers this event's programmed actions immediately.
+
+    This is fire-and-forget: the protocol provides no confirmation that the
+    event ran.
+    """
+    if self._timeclock is None:
+      raise LutronException("TimeclockEvent is not bound to a Timeclock")
+    self._timeclock._lutron.send(Lutron.OP_EXECUTE, Timeclock._CMD_TYPE,
+                                  self._timeclock.id,
+                                  Timeclock._ACTION_EXECUTE_EVENT,
+                                  self._event_number)
+
+  def set_enabled(self, enabled: bool) -> None:
+    """Enables or disables this event in the repeater's schedule."""
+    if self._timeclock is None:
+      raise LutronException("TimeclockEvent is not bound to a Timeclock")
+    self._timeclock._lutron.send(Lutron.OP_EXECUTE, Timeclock._CMD_TYPE,
+                                  self._timeclock.id,
+                                  Timeclock._ACTION_SET_EVENT_ENABLED,
+                                  self._event_number,
+                                  1 if enabled else 2)
+
+
+class Timeclock(LutronEntity):
+  """Represents a Lutron timeclock: the repeater's internal schedule of named
+  events.
+
+  Timeclocks are parsed from the <Timeclocks> section of the repeater's XML
+  database and exposed via Lutron.timeclocks. Events can be looked up by name
+  (case-insensitive) and triggered on demand, which is how occupancy sensors
+  that lack a programmatic "sensor off" command can be disabled/enabled from
+  Home Assistant.
+  """
+
+  _CMD_TYPE = 'TIMECLOCK'
+  _ACTION_EXECUTE_EVENT = 5
+  _ACTION_SET_EVENT_ENABLED = 6
+
+  def __init__(self, lutron: Lutron, name: str, integration_id: int, uuid: str) -> None:
+    super(Timeclock, self).__init__(lutron, name, uuid)
+    self._integration_id = integration_id
+    self._events: List[TimeclockEvent] = []
+    self._events_by_name: Dict[str, TimeclockEvent] = {}
+    self._lutron.register_id(Timeclock._CMD_TYPE, self)
+
+  def __str__(self) -> str:
+    return 'Timeclock name: "%s" id: %d events: %d' % (
+        self._name, self._integration_id, len(self._events))
+
+  def __repr__(self) -> str:
+    return str({'name': self._name, 'id': self._integration_id,
+                'events': len(self._events)})
+
+  @property
+  def id(self) -> int:
+    """The integration id of the timeclock."""
+    return self._integration_id
+
+  @property
+  def legacy_uuid(self) -> str:
+    return '%d-0' % self.id
+
+  @property
+  def events(self) -> Tuple[TimeclockEvent, ...]:
+    """Return the tuple of events in this timeclock."""
+    return tuple(self._events)
+
+  def add_event(self, event: TimeclockEvent) -> None:
+    """Adds an event that's part of this timeclock. Only used during
+    initial parsing."""
+    key = event.name.lower()
+    if key in self._events_by_name:
+      _LOGGER.warning("Duplicate timeclock event name %r in timeclock %r",
+                      event.name, self._name)
+      return
+    self._events_by_name[key] = event
+    event._timeclock = self
+    self._events.append(event)
+
+  def find_event(self, name: str) -> TimeclockEvent:
+    """Looks up an event by name (case-insensitive).
+
+    Raises LutronException if no event with that name exists in this
+    timeclock.
+    """
+    event = self._events_by_name.get(name.lower())
+    if event is None:
+      available = ', '.join(sorted(self._events_by_name))
+      raise LutronException(
+          "Timeclock event %r not found in timeclock %r; available: %s" %
+          (name, self._name, available))
+    return event
+
+  def execute_event(self, name: str) -> None:
+    """Triggers the named event's programmed actions immediately."""
+    self.find_event(name).execute()
+
+  def set_event_enabled(self, name: str, enabled: bool) -> None:
+    """Enables or disables the named event in the repeater's schedule."""
+    self.find_event(name).set_enabled(enabled)
+
+  def handle_update(self, args: List[str]) -> bool:
+    """Handles incoming ~TIMECLOCK responses. The library currently sends
+    no timeclock queries, so these are logged and dropped."""
+    _LOGGER.debug("TIMECLOCK response for %r: %s" % (self._name, args))
     return True
 
 
