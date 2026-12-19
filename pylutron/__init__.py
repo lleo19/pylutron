@@ -906,6 +906,12 @@ class LutronEntity(object):
     """
     return False
 
+def _setpoint_param(value: float) -> str:
+  """Format a setpoint for an HVAC command; 0 means unset, and the Lutron
+  integration protocol requires 255 to leave a parameter unchanged."""
+  return str(value) if value else "255"
+
+
 class HVAC(LutronEntity):
     """This is the HVAC entity in Lutron universe. This generally refers to a
   thermostat"""
@@ -1494,7 +1500,7 @@ class HVAC(LutronEntity):
         return
       self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
         self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_F.value), 
-        str(self._setpoint_heat_f), str(new_setpoint))
+        _setpoint_param(self._setpoint_heat_f), str(new_setpoint))
       self._setpoint_cool_f = new_setpoint
 
     @property
@@ -1511,7 +1517,7 @@ class HVAC(LutronEntity):
         return
       self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
         self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_F.value), 
-        str(new_setpoint), str(self._setpoint_cool_f))
+        str(new_setpoint), _setpoint_param(self._setpoint_cool_f))
       self._setpoint_heat_f = new_setpoint
 
     def last_setpoint_cool_c(self) -> float:
@@ -1542,7 +1548,7 @@ class HVAC(LutronEntity):
         return
       self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
         self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_C.value), 
-        str(self._setpoint_heat_c), str(new_setpoint))
+        _setpoint_param(self._setpoint_heat_c), str(new_setpoint))
       self._setpoint_cool_c = new_setpoint
 
     @property
@@ -1559,7 +1565,7 @@ class HVAC(LutronEntity):
         return
       self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
         self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_C.value), 
-        str(new_setpoint), str(self._setpoint_cool_c))
+        str(new_setpoint), _setpoint_param(self._setpoint_cool_c))
       self._setpoint_heat_c = new_setpoint
 
     def __do_query_current_temp(self) -> None:
