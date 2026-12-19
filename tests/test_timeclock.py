@@ -86,6 +86,16 @@ class TestTimeclockParsing(unittest.TestCase):
     def test_handle_update(self) -> None:
         self.assertTrue(self.timeclock.handle_update(['2', '05:32']))
 
+    def test_lutron_timeclock_execute_event(self) -> None:
+        self.lutron.timeclock_execute_event(8, 14)
+        self.lutron._conn.send.assert_called_with('#TIMECLOCK,8,5,14')  # type: ignore[attr-defined]
+
+    def test_lutron_timeclock_set_event_enabled(self) -> None:
+        self.lutron.timeclock_set_event_enabled(8, 13, False)
+        self.lutron._conn.send.assert_called_with('#TIMECLOCK,8,6,13,2')  # type: ignore[attr-defined]
+        self.lutron.timeclock_set_event_enabled(8, 13, True)
+        self.lutron._conn.send.assert_called_with('#TIMECLOCK,8,6,13,1')  # type: ignore[attr-defined]
+
 
 class TestTimeclockDispatch(unittest.TestCase):
     def setUp(self) -> None:
