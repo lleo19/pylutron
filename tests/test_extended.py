@@ -112,6 +112,29 @@ class TestExtendedCoverage(unittest.TestCase):
         self.assertTrue(ev1.is_set())
         self.assertTrue(ev2.is_set())
 
+    def test_request_helper_timeout_rearms(self) -> None:
+        """A waiter that times out must not suppress future queries."""
+        from pylutron import _RequestHelper
+        helper = _RequestHelper()
+        action = MagicMock()
+
+        # First request issues the action; no response ever arrives.
+        ev1 = helper.request(action)
+        self.assertFalse(ev1.wait(0.01))
+        self.assertEqual(action.call_count, 1)
+
+        # The abandoned waiter must have been discarded, so the next
+        # request issues its own action instead of silently waiting on
+        # the dead one.
+        ev2 = helper.request(action)
+        self.assertEqual(action.call_count, 2)
+
+        # notify() releases the still-pending waiter but not the
+        # discarded one.
+        helper.notify()
+        self.assertTrue(ev2.is_set())
+        self.assertFalse(ev1.is_set())
+
     def test_shade_commands(self) -> None:
         from pylutron import Shade
         shade = Shade(self.lutron, "Main Shade", 0, "SYSTEM_SHADE", 50, "2001")

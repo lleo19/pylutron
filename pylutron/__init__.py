@@ -785,6 +785,36 @@ class Lutron(object):
     return True
 
 
+class _TimeoutAwareEvent(object):
+  """Wraps a threading.Event so that a waiter which times out deregisters
+  itself from its _RequestHelper.
+
+  Without this, an abandoned waiter would linger in the helper's pending list
+  forever: _RequestHelper.request() only executes its action when the list is
+  empty, so a single leaked event would permanently suppress all further
+  queries for that device (every getter would silently time out and return
+  stale defaults).
+  """
+
+  def __init__(self, helper: "_RequestHelper",
+               event: threading.Event) -> None:
+    self._helper = helper
+    self._event = event
+
+  def wait(self, timeout: Optional[float] = None) -> bool:
+    """Waits for the event; on timeout, removes it from the helper."""
+    if self._event.wait(timeout):
+      return True
+    self._helper.discard(self._event)
+    return False
+
+  def set(self) -> None:
+    self._event.set()
+
+  def is_set(self) -> bool:
+    return self._event.is_set()
+
+
 class _RequestHelper(object):
   """A class to help with sending queries to the controller and waiting for
   responses.
@@ -792,13 +822,12 @@ class _RequestHelper(object):
   It is a wrapper used to help with executing a user action
   and then waiting for an event when that action completes.
 
-  The user calls request() and gets back a threading.Event on which they then
-  wait.
+  The user calls request() and gets back an event on which they then wait.
 
   If multiple clients of a lutron object (say an Output) want to get a status
   update on the current brightness (output level), we don't want to spam the
   controller with (near)identical requests. So, if a request is pending, we
-  just enqueue another waiter on the pending request and return a new Event
+  just enqueue another waiter on the pending request and return a new event
   object. All waiters will be woken up when the reply is received and the
   wait list is cleared.
 
@@ -811,7 +840,7 @@ class _RequestHelper(object):
     self.__lock = threading.Lock()
     self.__events: List[threading.Event] = []
 
-  def request(self, action: Callable[[], Any]) -> threading.Event:
+  def request(self, action: Callable[[], Any]) -> _TimeoutAwareEvent:
     """Request an action to be performed, in case one."""
     ev = threading.Event()
     first = False
@@ -821,7 +850,16 @@ class _RequestHelper(object):
       self.__events.append(ev)
     if first:
       action()
-    return ev
+    return _TimeoutAwareEvent(self, ev)
+
+  def discard(self, event: threading.Event) -> None:
+    """Removes an event from the pending list, e.g. when a waiter times out
+    and gives up on its query. No-op if the event is not pending."""
+    with self.__lock:
+      try:
+        self.__events.remove(event)
+      except ValueError:
+        pass
 
   def notify(self) -> None:
     with self.__lock:
@@ -1469,6 +1507,12 @@ class HVAC(LutronEntity):
                 "Error handling HVAC action %s for integration %d",
                 args[0], self._integration_id)
               return False
+            # Wake any waiter regardless of whether the handler considered the
+            # value changed: the handlers only notify on change, but a query
+            # waiter must be released by every response so the caller's
+            # blocking getter can proceed (and, if the value is unchanged,
+            # time out and re-arm future queries).
+            self._query_waiters.notify()
 
         return True
 

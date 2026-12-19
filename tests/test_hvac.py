@@ -118,6 +118,22 @@ class TestHVACUpdates(unittest.TestCase):
         self.assertEqual(cool, '72.0')
         self.assertEqual(self.hvac.last_setpoint_cool_f(), 72.0)
 
+    def test_setpoint_setters_send_255_for_unset_paired_param(self) -> None:
+        # Lutron protocol: 255 means "leave the paired parameter unchanged";
+        # sending 0 (the unset cache default) would be an out-of-range
+        # setpoint and can make the repeater reject the command.
+        self.hvac.setpoint_cool_f = 72.0
+        self.assertEqual(self.sent[-1][4], '255')   # heat unset -> 255
+        self.assertEqual(self.sent[-1][5], '72.0')  # cool as given
+        self.hvac.setpoint_heat_f = 68.0
+        self.assertEqual(self.sent[-1][4], '68.0')
+        self.assertEqual(self.sent[-1][5], '72.0')  # cached cool echoed
+        self.hvac.setpoint_cool_c = 22.0
+        self.assertEqual(self.sent[-1][4], '255')   # heat C unset -> 255
+        self.hvac.setpoint_heat_c = 20.0
+        self.assertEqual(self.sent[-1][4], '20.0')
+        self.assertEqual(self.sent[-1][5], '22.0')  # cached cool C echoed
+
     def test_mode_setter_sends_execute(self) -> None:
         self.hvac.current_mode = 'HEAT'
         self.assertEqual(len(self.sent), 1)
@@ -301,6 +317,41 @@ class TestHVACUpdates(unittest.TestCase):
         self.assertEqual(self.hvac.setpoint_cool_f_no_eco, 72.0)
         self.assertEqual([args[3] for args in self.sent],
                          ['8', '11', '13', '12', '12'])
+
+    def test_no_change_response_still_releases_waiters(self) -> None:
+        # A response whose value equals the cached default (e.g. schedule
+        # status SCHEDULE_UNAVAILABLE reported as 0) is not considered a
+        # change by the handler, but it must still release the getter that
+        # is blocked waiting for it; otherwise the query machinery stalls.
+        responses = {
+            str(HVAC.Event.SCHEDULE_STATUS.value): ['7', '0'],
+            str(HVAC.Event.TEMP_CURRENT_F.value): ['1', '68'],
+            str(HVAC.Event.OPERATING_MODE.value): ['3', '2'],
+        }
+
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if str(args[0]) in responses:
+                self.hvac.handle_update(responses[str(args[0])])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.schedule_status, 'SCHEDULE_UNAVAILABLE')
+        self.assertEqual(self.hvac.current_temp_f, 68)
+        self.assertEqual(self.hvac.current_mode, 'HEAT')
+        self.assertEqual([str(args[3]) for args in self.sent],
+                         ['7', '1', '15', '3'])
+
+    def test_unanswered_query_does_not_stall_future_queries(self) -> None:
+        # Regression test for the Thermostat2 stall: when the controller
+        # never answers a query, the timed-out waiter used to remain in
+        # _RequestHelper's pending list forever, so every later request()
+        # saw a pending query and no further queries were ever sent.
+        self.lutron.send = lambda *args: self.sent.append(args)  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.schedule_status, 'SCHEDULE_UNAVAILABLE')
+        self.assertEqual(self.hvac.current_mode, 'OFF')
+        self.assertEqual(self.hvac.current_temp_f, 0)
+        self.assertEqual([str(args[3]) for args in self.sent],
+                         ['7', '3', '1', '15'])
 
 
 if __name__ == '__main__':
