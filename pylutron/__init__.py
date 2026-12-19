@@ -744,6 +744,27 @@ class Lutron(object):
         (cmd, str(integration_id)) + tuple((str(x) for x in args if x is not None)))
     self._conn.send(op + out_cmd)
 
+  def timeclock_execute_event(self, timeclock_id: int, event_index: int) -> None:
+    """Execute the indexed event of the given timeclock.
+
+    Convenience wrapper around the raw TIMECLOCK protocol command (action 5)
+    used by the Home Assistant service layer, which addresses events by
+    numeric index (1-based, per the protocol).
+    """
+    self.send(Lutron.OP_EXECUTE, Timeclock._CMD_TYPE, timeclock_id,
+              Timeclock._ACTION_EXECUTE_EVENT, event_index)
+
+  def timeclock_set_event_enabled(self, timeclock_id: int, event_index: int,
+                                   enabled: bool) -> None:
+    """Enable or disable the indexed event of the given timeclock.
+
+    Convenience wrapper around the raw TIMECLOCK protocol command (action 6,
+    1 = enable, 2 = disable).
+    """
+    self.send(Lutron.OP_EXECUTE, Timeclock._CMD_TYPE, timeclock_id,
+              Timeclock._ACTION_SET_EVENT_ENABLED, event_index,
+              1 if enabled else 2)
+
   def load_xml_db(self, cache_path: Optional[str] = None) -> bool:
     """Load the Lutron database from the server.
 
