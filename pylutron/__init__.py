@@ -1896,6 +1896,64 @@ class HVAC(LutronEntity):
       ev.wait(1.0)
       return self._fan_status
 
+    def last_single_setpoint_f(self) -> float:
+      """Returns last cached value of the single setpoint (Fahrenheit), no
+      query performed."""
+      return self._single_setpoint_f
+
+    def last_negative_drift_f(self) -> float:
+      """Returns last cached value of the negative drift (Fahrenheit), no
+      query performed."""
+      return self._negative_drift_f
+
+    def last_positive_drift_f(self) -> float:
+      """Returns last cached value of the positive drift (Fahrenheit), no
+      query performed."""
+      return self._positive_drift_f
+
+    def __do_query_single_setpoint_f(self) -> None:
+      """Helper to perform the actual query of the single setpoint and drifts
+      in Fahrenheit"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE,
+        self._integration_id, str(HVAC.Event.SINGLE_SETPOINT_F.value))
+
+    @property
+    def single_setpoint_f(self) -> float:
+      """Returns the single setpoint (Fahrenheit) by querying the remote
+      controller."""
+      ev = self._query_waiters.request(self.__do_query_single_setpoint_f)
+      ev.wait(1.0)
+      return self._single_setpoint_f
+
+    def last_single_setpoint_c(self) -> float:
+      """Returns last cached value of the single setpoint (Celsius), no
+      query performed."""
+      return self._single_setpoint_c
+
+    def last_negative_drift_c(self) -> float:
+      """Returns last cached value of the negative drift (Celsius), no
+      query performed."""
+      return self._negative_drift_c
+
+    def last_positive_drift_c(self) -> float:
+      """Returns last cached value of the positive drift (Celsius), no
+      query performed."""
+      return self._positive_drift_c
+
+    def __do_query_single_setpoint_c(self) -> None:
+      """Helper to perform the actual query of the single setpoint and drifts
+      in Celsius"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE,
+        self._integration_id, str(HVAC.Event.SINGLE_SETPOINT_C.value))
+
+    @property
+    def single_setpoint_c(self) -> float:
+      """Returns the single setpoint (Celsius) by querying the remote
+      controller."""
+      ev = self._query_waiters.request(self.__do_query_single_setpoint_c)
+      ev.wait(1.0)
+      return self._single_setpoint_c
+
 class Output(LutronEntity):
   """This is the output entity in Lutron universe. This generally refers to a
   switched/dimmed load, e.g. light fixture, outlet, etc."""

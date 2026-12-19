@@ -209,6 +209,35 @@ class TestHVACUpdates(unittest.TestCase):
         self.assertEqual(self.sent[-1],
                          (Lutron.OP_QUERY, HVAC._CMD_TYPE, 42, '20'))
 
+    def test_single_setpoint_events_and_accessors(self) -> None:
+        # Actions 18/19: (single setpoint, negative drift, positive drift)
+        self.hvac.handle_update(['18', '63', '9', '9'])
+        self.assertEqual(self.hvac.last_single_setpoint_f(), 63.0)
+        self.assertEqual(self.hvac.last_negative_drift_f(), 9.0)
+        self.assertEqual(self.hvac.last_positive_drift_f(), 9.0)
+        self.assertEqual(self.events[-1][0], HVAC.Event.SINGLE_SETPOINT_F)
+        self.hvac.handle_update(['19', '17.2', '5.0', '5.0'])
+        self.assertEqual(self.hvac.last_single_setpoint_c(), 17.2)
+        self.assertEqual(self.hvac.last_negative_drift_c(), 5.0)
+        self.assertEqual(self.hvac.last_positive_drift_c(), 5.0)
+        self.assertEqual(self.events[-1][0], HVAC.Event.SINGLE_SETPOINT_C)
+
+    def test_single_setpoint_properties_query_controller(self) -> None:
+        responses = {
+            str(HVAC.Event.SINGLE_SETPOINT_F.value): ['18', '63', '9', '9'],
+            str(HVAC.Event.SINGLE_SETPOINT_C.value): ['19', '17.2', '5', '5'],
+        }
+
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if args[0] in responses:
+                self.hvac.handle_update(responses[args[0]])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.single_setpoint_f, 63.0)
+        self.assertEqual(self.hvac.single_setpoint_c, 17.2)
+        self.assertEqual([args[3] for args in self.sent], ['18', '19'])
+
     def test_malformed_handler_args_do_not_raise(self) -> None:
         # An undocumented enum value must not propagate out of handle_update
         # (it would tear down the reader thread).
