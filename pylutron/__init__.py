@@ -1059,6 +1059,7 @@ class HVAC(LutronEntity):
         self._single_setpoint_c: float = 0.0
         self._negative_drift_c: float = 0.0
         self._positive_drift_c: float = 0.0
+        self._fan_status: int = 0
 
     def __str__(self) -> str:
         """Returns a pretty-printed string for this object."""
@@ -1372,11 +1373,15 @@ class HVAC(LutronEntity):
             return False
 
         def _u_schedule_event(schedule: str, event: str, hh: str, mm: str,
-                               sph: str, spc: str) -> bool:
-            """Handles schedule event details: start time and setpoints"""
+                               spc: str, sph: str) -> bool:
+            """Handles schedule event details: start time and setpoints.
+
+            Parameter order per the repeater: (Schedule#, Event#, HH, MM, SPC,
+            SPH) -- cool setpoint precedes heat setpoint.
+            """
             key = (int(schedule), int(event))
             entry = {'hour': int(hh), 'minute': int(mm),
-                     'setpoint_heat': float(sph), 'setpoint_cool': float(spc)}
+                     'setpoint_cool': float(spc), 'setpoint_heat': float(sph)}
             if self._schedule_events.get(key) != entry:
               self._schedule_events[key] = entry
               self._query_waiters.notify()
@@ -1397,6 +1402,21 @@ class HVAC(LutronEntity):
               self._dispatch_event(
                 HVAC.Event.SCHEDULE_DAY_ASSIGNMENT,
                 {'schedule': sched, 'bitmap': days}
+              )
+              return True
+            return False
+
+        def _u_fan_status(status: str) -> bool:
+            """Handles the raw fan status (action 20). Its value semantics are
+            undocumented (hardware observed reporting 0), so the raw number is
+            cached and dispatched as-is."""
+            value = int(status)
+            if self._fan_status != value:
+              self._fan_status = value
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.FAN_STATUS,
+                {'fan_status': self._fan_status}
               )
               return True
             return False
@@ -1430,10 +1450,19 @@ class HVAC(LutronEntity):
           HVAC.Event.SINGLE_SETPOINT_C: _u_single_setpoint_c,
           HVAC.Event.SCHEDULE_EVENT: _u_schedule_event,
           HVAC.Event.SCHEDULE_DAY_ASSIGNMENT: _u_schedule_day_assignment,
+          HVAC.Event.FAN_STATUS: _u_fan_status,
         }
         if event in handler_functions:
             handler = handler_functions[event]
-            handler(*args[1:])
+            try:
+              handler(*args[1:])
+            except Exception:
+              # An unexpected parameter format or undocumented enum value from
+              # the controller must not tear down the reader thread.
+              _LOGGER.exception(
+                "Error handling HVAC action %s for integration %d",
+                args[0], self._integration_id)
+              return False
 
         return True
 
@@ -1849,6 +1878,23 @@ class HVAC(LutronEntity):
         lambda: self.__do_query_schedule_day_assignment(schedule))
       ev.wait(1.0)
       return self._schedule_day_assignments.get(schedule)
+
+    def last_fan_status(self) -> int:
+      """Returns last cached value of the raw fan status, no query performed."""
+      return self._fan_status
+
+    def __do_query_fan_status(self) -> None:
+      """Helper to perform the actual query of the fan status"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE,
+        self._integration_id, str(HVAC.Event.FAN_STATUS.value))
+
+    @property
+    def fan_status(self) -> int:
+      """Returns the raw fan status by querying the remote controller. Value
+      semantics are undocumented; see last_fan_status()."""
+      ev = self._query_waiters.request(self.__do_query_fan_status)
+      ev.wait(1.0)
+      return self._fan_status
 
 class Output(LutronEntity):
   """This is the output entity in Lutron universe. This generally refers to a

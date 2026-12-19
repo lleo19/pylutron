@@ -175,11 +175,11 @@ class TestHVACUpdates(unittest.TestCase):
         self.assertEqual(self.events[-1][1]['setpoint_cool_f'], 72.0)
 
     def test_schedule_event_and_day_assignment(self) -> None:
-        # ~HVAC,42,9,1,2,08,00,65,78
+        # ~HVAC,42,9,1,2,08,00,SPC,SPH (cool setpoint precedes heat)
         self.hvac.handle_update(['9', '1', '2', '08', '00', '65', '78'])
         self.assertEqual(self.hvac.last_schedule_event(1, 2),
                          {'hour': 8, 'minute': 0,
-                          'setpoint_heat': 65.0, 'setpoint_cool': 78.0})
+                          'setpoint_cool': 65.0, 'setpoint_heat': 78.0})
         self.assertEqual(self.events[-1][0], HVAC.Event.SCHEDULE_EVENT)
         # ~HVAC,42,10,1,06 -> Monday and Tuesday active
         self.hvac.handle_update(['10', '1', '06'])
@@ -188,6 +188,32 @@ class TestHVACUpdates(unittest.TestCase):
             self.events[-1][0], HVAC.Event.SCHEDULE_DAY_ASSIGNMENT)
         self.assertIsNone(self.hvac.last_schedule_event(1, 3))
         self.assertIsNone(self.hvac.last_schedule_day_assignment(2))
+
+    def test_fan_status_event_and_property(self) -> None:
+        # Action 20 returns a raw number; hardware observed 0 on a
+        # heating-only system.
+        self.hvac.handle_update(['20', '1'])
+        self.assertEqual(self.hvac.last_fan_status(), 1)
+        self.assertEqual(self.events[-1][0], HVAC.Event.FAN_STATUS)
+        self.assertEqual(self.events[-1][1]['fan_status'], 1)
+        self.hvac.handle_update(['20', '0'])
+        self.assertEqual(self.hvac.last_fan_status(), 0)
+
+        def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
+            self.sent.append((op, cmd, integration_id, *args))
+            if args[0] == str(HVAC.Event.FAN_STATUS.value):
+                self.hvac.handle_update([args[0], '2'])
+
+        self.lutron.send = fake_send  # type: ignore[method-assign]
+        self.assertEqual(self.hvac.fan_status, 2)
+        self.assertEqual(self.sent[-1],
+                         (Lutron.OP_QUERY, HVAC._CMD_TYPE, 42, '20'))
+
+    def test_malformed_handler_args_do_not_raise(self) -> None:
+        # An undocumented enum value must not propagate out of handle_update
+        # (it would tear down the reader thread).
+        self.assertFalse(self.hvac.handle_update(['4', '99']))
+        self.assertFalse(self.hvac.handle_update(['999', '1']))
 
     def test_eco_offset_property_queries_controller(self) -> None:
         def fake_send(op: str, cmd: str, integration_id: int, *args: Any) -> None:
@@ -210,7 +236,7 @@ class TestHVACUpdates(unittest.TestCase):
         self.lutron.send = fake_send  # type: ignore[method-assign]
         self.assertEqual(self.hvac.get_schedule_event(1, 2),
                          {'hour': 8, 'minute': 0,
-                          'setpoint_heat': 65.0, 'setpoint_cool': 78.0})
+                          'setpoint_cool': 65.0, 'setpoint_heat': 78.0})
         self.assertEqual(self.sent[0],
                          (Lutron.OP_QUERY, HVAC._CMD_TYPE, 42, '9', '1', '2'))
 
