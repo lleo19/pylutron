@@ -602,6 +602,13 @@ class LutronXmlDbParser(object):
                           name=timeclock_xml.get('Name') or "Unknown Timeclock",
                           integration_id=int(timeclock_xml.get('IntegrationID') or 0),
                           uuid=timeclock_xml.get('UUID') or "")
+    modes_xml = timeclock_xml.find('TimeclockModes')
+    if modes_xml is not None:
+      for mode_xml in modes_xml:
+        if mode_xml.tag != 'TimeclockMode':
+          continue
+        timeclock.add_mode(mode_xml.get('Name') or "",
+                           int(mode_xml.get('Index') or 0))
     events_xml = timeclock_xml.find('TimeClockEvents')
     if events_xml is not None:
       for event_xml in events_xml:
@@ -915,7 +922,7 @@ class LutronEntity(object):
     """Subscribes to events from this entity.
 
     handler: A callable object that takes the following arguments (in order)
-             obj: the LutrongEntity object that generated the event
+             obj: the LutronEntity object that generated the event
              context: user-supplied (to subscribe()) context object
              event: the LutronEvent that was generated.
              params: a dict of event-specific parameters
@@ -1727,6 +1734,12 @@ class Timeclock(LutronEntity):
   that lack a programmatic "sensor off" command can be disabled/enabled from
   Home Assistant.
 
+  The repeater's timeclock modes (e.g. Away, Normal, plus any custom modes
+  the homeowner programmed) are parsed from the <TimeclockModes> section and
+  exposed via the modes property. set_occupancy_sensor() uses a hardcoded
+  mode name ('Occupancy Sensor Events') to identify the events that toggle
+  occupancy sensors, keeping time-bound homeowner events out of scope.
+
   NOTE: The event number used on the wire corresponds to the EventNumber
   attribute in the repeater's XML database. Event numbers are project
   dependent and can shift if events are added/removed/reordered in the
@@ -1737,11 +1750,23 @@ class Timeclock(LutronEntity):
   _CMD_TYPE = 'TIMECLOCK'
   _ACTION_EXECUTE_EVENT = 5
   _ACTION_SET_EVENT_ENABLED = 6
+  _ACTION_SET_CURRENT_MODE = 1
+
+  # The hardcoded timeclock mode name (matched case-insensitively against
+  # each event's Mode attribute) whose events toggle occupancy sensors.
+  OCCUPANCY_MODE_NAME = 'occupancy sensor events'
+
+  # Maps the public state names accepted by set_occupancy_sensor() to the
+  # event name suffix programmed in the repeater: '<prefix> <suffix>'.
+  _STATE_SUFFIX: Dict[str, str] = {'on': 'On', 'off': 'Off', 'vacancy': 'Vac'}
 
   def __init__(self, lutron: Lutron, name: str, integration_id: int, uuid: str) -> None:
     super(Timeclock, self).__init__(lutron, name, uuid)
     self._integration_id = integration_id
     self._events: Dict[str, Dict[str, Any]] = {}
+    self._modes: Dict[str, int] = {}
+    self._mode_waiters = _RequestHelper()
+    self._current_mode_index: Optional[int] = None
     self._lutron.register_id(Timeclock._CMD_TYPE, self)
 
   def __str__(self) -> str:
@@ -1769,6 +1794,62 @@ class Timeclock(LutronEntity):
     'time', 'variable_event', 'days', 'mode', and 'uuid'.
     """
     return tuple(self._events.values())
+
+  @property
+  def modes(self) -> Tuple[Tuple[str, int], ...]:
+    """Return the timeclock modes as (name, index) tuples, sorted by index.
+
+    Mode indexes are project dependent: they correspond to the Index
+    attribute of each <TimeclockMode> in the repeater's XML database.
+    """
+    return tuple(sorted(((name, index) for name, index in self._modes.items()),
+                        key=lambda pair: pair[1]))
+
+  def add_mode(self, name: str, index: int) -> None:
+    """Adds a timeclock mode. Only used during initial parsing."""
+    key = name.lower()
+    if key in self._modes:
+      _LOGGER.warning("Duplicate timeclock mode %r in timeclock %r",
+                      name, self._name)
+      return
+    self._modes[key] = index
+
+  def mode_index(self, name: str) -> int:
+    """Looks up a timeclock mode's index by name (case-insensitive).
+
+    Raises LutronException if no mode with that name exists in this
+    timeclock.
+    """
+    index = self._modes.get(name.lower())
+    if index is None:
+      available = ', '.join(sorted(self._modes))
+      raise LutronException(
+          "Timeclock mode %r not found in timeclock %r; available: %s" %
+          (name, self._name, available))
+    return index
+
+  def _do_query_mode(self) -> None:
+    """Helper to perform the actual query of the current timeclock mode.
+    The repeater replies with ~TIMECLOCK,<id>,1,<mode index>."""
+    self._lutron.send(Lutron.OP_QUERY, Timeclock._CMD_TYPE,
+                      self._integration_id, Timeclock._ACTION_SET_CURRENT_MODE)
+
+  @property
+  def current_mode(self) -> Optional[str]:
+    """Returns the current timeclock mode name by querying the controller.
+
+    Returns None if the controller does not answer within the timeout. The
+    mode is also tracked passively from any incoming ~TIMECLOCK mode
+    responses, so switching modes on a physical keypad keeps this accurate.
+    """
+    ev = self._mode_waiters.request(self._do_query_mode)
+    ev.wait(1.0)
+    if self._current_mode_index is None:
+      return None
+    for name, index in self._modes.items():
+      if index == self._current_mode_index:
+        return name
+    return None
 
   def add_event(self, event: Dict[str, Any]) -> None:
     """Adds an event that's part of this timeclock. Only used during
@@ -1813,10 +1894,101 @@ class Timeclock(LutronEntity):
                       Timeclock._ACTION_SET_EVENT_ENABLED,
                       event['event_number'], 1 if enabled else 2)
 
+  def _set_mode(self, mode: Union[str, int]) -> None:
+    """Sets the current timeclock mode, by name (case-insensitive) or index.
+
+    Sends #TIMECLOCK,<id>,1,<mode index> and updates the tracked current
+    mode optimistically; the controller's own ~TIMECLOCK mode responses keep
+    the tracked value authoritative.
+    """
+    if isinstance(mode, int):
+      index = mode
+    else:
+      index = self.mode_index(mode)
+    self._lutron.send(Lutron.OP_EXECUTE, Timeclock._CMD_TYPE,
+                      self._integration_id,
+                      Timeclock._ACTION_SET_CURRENT_MODE, index)
+    self._current_mode_index = index
+
+  @property
+  def occupancy_sensor_events(self) -> Tuple[Dict[str, Any], ...]:
+    """Return the events whose Mode attribute list contains the hardcoded
+    occupancy mode name (case-insensitive). These are the events that
+    toggle occupancy sensors; time-bound homeowner events programmed for
+    other modes are excluded."""
+    mode_name = Timeclock.OCCUPANCY_MODE_NAME.lower()
+    events = []
+    for event in self._events.values():
+      modes = [m.strip().lower() for m in str(event.get('mode', '')).split(',')
+               if m.strip()]
+      if mode_name in modes:
+        events.append(event)
+    return tuple(events)
+
+  def set_occupancy_sensor(self, prefix: str, state: str) -> None:
+    """Sets an occupancy sensor (group)'s state by toggling the matching
+    timeclock event.
+
+    The event is resolved by name: '<prefix> <suffix>', where suffix is
+    derived from state ('on' -> 'On', 'off' -> 'Off', 'vacancy' -> 'Vac'),
+    matched case-insensitively among the events programmed for the hardcoded
+    occupancy mode (OCCUPANCY_MODE_NAME) only. Events are addressed by their
+    EventNumber on the wire, so event indexes that don't restart per mode
+    are handled transparently.
+
+    If the controller's current mode doesn't run the event (the event is
+    mode-gated to another mode), the mode round-trip is handled internally:
+    switch to the occupancy mode, execute the event, and restore the previous
+    mode.
+    """
+    state_key = str(state).lower()
+    if state_key not in Timeclock._STATE_SUFFIX:
+      raise LutronException(
+          "Unknown occupancy sensor state %r; expected one of: %s" %
+          (state, ', '.join(sorted(Timeclock._STATE_SUFFIX))))
+    target_name = '%s %s' % (prefix, Timeclock._STATE_SUFFIX[state_key])
+    target_key = target_name.lower()
+    event = None
+    for candidate in self.occupancy_sensor_events:
+      if str(candidate.get('name', '')).lower() == target_key:
+        event = candidate
+        break
+    if event is None:
+      available = ', '.join(sorted(str(c.get('name', ''))
+                                   for c in self.occupancy_sensor_events))
+      raise LutronException(
+          "Occupancy sensor event %r not found in timeclock %r; available: %s" %
+          (target_name, self._name, available))
+    event_modes = set(m.strip().lower()
+                      for m in str(event.get('mode', '')).split(',')
+                      if m.strip())
+    previous_mode = self.current_mode
+    needs_wrap = previous_mode is None or previous_mode.lower() not in event_modes
+    if needs_wrap:
+      self._set_mode(Timeclock.OCCUPANCY_MODE_NAME)
+    self._lutron.send(Lutron.OP_EXECUTE, Timeclock._CMD_TYPE,
+                      self._integration_id,
+                      Timeclock._ACTION_EXECUTE_EVENT,
+                      event['event_number'])
+    if needs_wrap and previous_mode is not None:
+      self._set_mode(previous_mode)
+    elif needs_wrap:
+      _LOGGER.warning(
+          "Current timeclock mode unknown; left timeclock %r in mode %r "
+          "after firing occupancy event %r",
+          self._name, Timeclock.OCCUPANCY_MODE_NAME, target_name)
+
   def handle_update(self, args: List[str]) -> bool:
-    """Handles incoming ~TIMECLOCK responses. The library currently sends
-    no timeclock queries, so these are logged and dropped."""
+    """Handles incoming ~TIMECLOCK responses. Tracks the current timeclock
+    mode (action 1 responses); other responses are logged and dropped."""
     _LOGGER.debug("TIMECLOCK response for %r: %s" % (self._name, args))
+    if len(args) >= 2 and args[0] == str(Timeclock._ACTION_SET_CURRENT_MODE):
+      try:
+        index = int(args[1])
+      except ValueError:
+        return True
+      self._current_mode_index = index
+      self._mode_waiters.notify()
     return True
 
 
