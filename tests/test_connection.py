@@ -39,7 +39,7 @@ class TestLutronConnection(AsyncTestBase):
         
         self.mock_writer.write.assert_any_call(b'user\r\n')
         self.mock_writer.write.assert_any_call(b'pass\r\n')
-        self.assertEqual(self.mock_writer.drain.call_count, 9)
+        self.assertEqual(self.mock_writer.drain.call_count, 10)
 
     async def test_successful_login_qnet(self) -> None:
         """Test successful login with QNET> prompt."""

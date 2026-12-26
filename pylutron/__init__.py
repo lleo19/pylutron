@@ -265,6 +265,7 @@ class LutronConnection(threading.Thread):
     await self._send_coro("#MONITORING,5,1")
     await self._send_coro("#MONITORING,6,1")
     await self._send_coro("#MONITORING,8,1")
+    await self._send_coro("#MONITORING,17,1")
 
   def _disconnect_locked(self) -> None:
     """Closes the current connection. Assume self._lock is held."""
@@ -326,10 +327,10 @@ class LutronConnection(threading.Thread):
         if not self._ever_connected:
           self._exception = LutronException(str(e))
           self._done = True
-      
+
       with self._lock:
         self._disconnect_locked()
-      
+
       if not self._done:
         # don't spam reconnect. disconnect() cancels the task, so this does not
         # delay shutdown.
@@ -381,6 +382,7 @@ class LutronXmlDbParser(object):
     self._xml_db_str = xml_db_str
     self.areas: List[Area] = []
     self.timeclocks: List[Timeclock] = []
+    self.hvacs: List[HVAC] = []
     self._occupancy_groups: Dict[str, OccupancyGroup] = {}
     self.project_name: Optional[str] = None
 
@@ -437,7 +439,34 @@ class LutronXmlDbParser(object):
           for area_xml in areas.iter('Area'):
             area = self._parse_area(area_xml)
             self.areas.append(area)
+
+    # HVAC controllers are in their own parent node so we need to parse these in their own loop
+    # in this version we only get the core values and ignore any schedules.
+    # schedules could be added in a later version
+    hvac_area = root.find('HVACs')
+    if hvac_area is not None:
+      for hvac_xml in hvac_area.iter('HVAC'):
+        hvac = self._parse_hvac(hvac_xml)
+        _LOGGER.debug('HVAC Values: %s', vars(hvac))
+        self.hvacs.append(hvac)
+
     return True
+
+  def _parse_hvac(self, hvac_xml: ET.Element) -> HVAC:
+    """Parses an HVAC, which is generally a thermostat controlling a heating ventilation and cooling unit"""
+    return HVAC(self._lutron,
+                name=hvac_xml.get('Name') or "Unknown HVAC",
+                integration_id=int(hvac_xml.get('IntegrationID') or 0),
+                uuid=hvac_xml.get('UUID') or "",
+                temp_units=int(hvac_xml.get('TemperatureUnits') or 0),
+                avail_op_modes=hvac_xml.get('AvailableOperatingModes') or "",
+                avail_fan_modes=hvac_xml.get('AvailableFanModes') or "",
+                avail_misc_features=hvac_xml.get('AvailableMiscFeatures') or "",
+                min_temp_cool=hvac_xml.get('MinCoolSet') or "",
+                max_temp_cool=hvac_xml.get('MaxCoolSet') or "",
+                min_temp_heat=hvac_xml.get('MinHeatSet') or "",
+                max_temp_heat=hvac_xml.get('MaxHeatSet') or "",
+                heat_cool_delta=hvac_xml.get('HeatCoolDelta') or "")
 
   def _parse_area(self, area_xml: ET.Element) -> Area:
     """Parses an Area tag, which is effectively a room, depending on how the
@@ -653,12 +682,18 @@ class Lutron(object):
     self._legacy_subscribers: Dict[LutronEntity, Callable[[LutronEntity], None]] = {}
     self._areas: List[Area] = []
     self._timeclocks: List[Timeclock] = []
+    self._hvacs: List[HVAC] = []
     self._guid = ""
 
   @property
   def areas(self) -> List[Area]:
     """Return the areas that were discovered for this Lutron controller."""
     return self._areas
+  
+  @property
+  def hvacs(self) -> List[HVAC]:
+    """Return the hvacs that were discovered for this Lutron controller."""
+    return self._hvacs
 
   @property
   def timeclocks(self) -> List[Timeclock]:
@@ -809,6 +844,7 @@ class Lutron(object):
     assert(parser.parse())     # throw our own exception
     self._areas = parser.areas
     self._timeclocks = parser.timeclocks
+    self._hvacs = parser.hvacs
     self._name = parser.project_name or ""
 
     _LOGGER.info('Found Lutron project: %s, %d areas' % (
@@ -822,6 +858,36 @@ class Lutron(object):
     return True
 
 
+class _TimeoutAwareEvent(object):
+  """Wraps a threading.Event so that a waiter which times out deregisters
+  itself from its _RequestHelper.
+
+  Without this, an abandoned waiter would linger in the helper's pending list
+  forever: _RequestHelper.request() only executes its action when the list is
+  empty, so a single leaked event would permanently suppress all further
+  queries for that device (every getter would silently time out and return
+  stale defaults).
+  """
+
+  def __init__(self, helper: "_RequestHelper",
+               event: threading.Event) -> None:
+    self._helper = helper
+    self._event = event
+
+  def wait(self, timeout: Optional[float] = None) -> bool:
+    """Waits for the event; on timeout, removes it from the helper."""
+    if self._event.wait(timeout):
+      return True
+    self._helper.discard(self._event)
+    return False
+
+  def set(self) -> None:
+    self._event.set()
+
+  def is_set(self) -> bool:
+    return self._event.is_set()
+
+
 class _RequestHelper(object):
   """A class to help with sending queries to the controller and waiting for
   responses.
@@ -829,13 +895,12 @@ class _RequestHelper(object):
   It is a wrapper used to help with executing a user action
   and then waiting for an event when that action completes.
 
-  The user calls request() and gets back a threading.Event on which they then
-  wait.
+  The user calls request() and gets back an event on which they then wait.
 
   If multiple clients of a lutron object (say an Output) want to get a status
   update on the current brightness (output level), we don't want to spam the
   controller with (near)identical requests. So, if a request is pending, we
-  just enqueue another waiter on the pending request and return a new Event
+  just enqueue another waiter on the pending request and return a new event
   object. All waiters will be woken up when the reply is received and the
   wait list is cleared.
 
@@ -848,7 +913,7 @@ class _RequestHelper(object):
     self.__lock = threading.Lock()
     self.__events: List[threading.Event] = []
 
-  def request(self, action: Callable[[], Any]) -> threading.Event:
+  def request(self, action: Callable[[], Any]) -> _TimeoutAwareEvent:
     """Request an action to be performed, in case one."""
     ev = threading.Event()
     first = False
@@ -858,7 +923,16 @@ class _RequestHelper(object):
       self.__events.append(ev)
     if first:
       action()
-    return ev
+    return _TimeoutAwareEvent(self, ev)
+
+  def discard(self, event: threading.Event) -> None:
+    """Removes an event from the pending list, e.g. when a waiter times out
+    and gives up on its query. No-op if the event is not pending."""
+    with self.__lock:
+      try:
+        self.__events.remove(event)
+      except ValueError:
+        pass
 
   def notify(self) -> None:
     with self.__lock:
@@ -943,6 +1017,1065 @@ class LutronEntity(object):
     """
     return False
 
+def _setpoint_param(value: float) -> str:
+  """Format a setpoint for an HVAC command; 0 means unset, and the Lutron
+  integration protocol requires 255 to leave a parameter unchanged."""
+  return str(value) if value else "255"
+
+
+class HVAC(LutronEntity):
+    """This is the HVAC entity in Lutron universe. This generally refers to a
+  thermostat"""
+    _CMD_TYPE = "HVAC"
+
+    class FanModes(Enum):
+        """Possible fan modes"""
+        AUTO = 1
+        ON = 2
+        CYCLER = 3
+        NO_FAN = 4
+        HIGH = 5
+        MEDIUM = 6
+        LOW = 7
+        TOP = 8
+
+    class OperatingModes(Enum):
+        """Possible operating modes"""
+        OFF = 1
+        HEAT = 2
+        COOL = 3
+        AUTO = 4
+        EMERGENCY_HEAT = 5
+        LOCKED = 6
+        FAN = 7
+        DRY = 8
+
+    class CallStatus(Enum):
+        """Possible status"""
+        OFFLASTHEAT = 0
+        HEATS1 = 1
+        HEATS1S2 = 2
+        HEATS1S2S3 = 3
+        HEATS3 = 4
+        OFFLASTCOOL = 5
+        COOLS1 = 6
+        COOLS1S2 = 7
+        OFF = 8
+        EMGHEAT = 9
+        DRY = 10
+
+    class ScheduleStatus(Enum):
+        """Possible status"""
+        SCHEDULE_UNAVAILABLE = 0
+        FOLLOWING_SCHEDULE = 1
+        PERMANENT_HOLD = 2
+        TEMPORARY_HOLD = 3
+
+    class SensorStatus(Enum):
+        """Possible temperature sensor connection statuses"""
+        ALL_SENSORS_ACTIVE = 1
+        MISSING_SENSOR = 2
+        WIRED_SENSOR_ONLY = 3
+        NO_SENSOR = 4
+
+    class SystemMode(Enum):
+        """Possible system modes"""
+        NORMAL = 1
+        AWAY = 2
+        GREEN = 3
+
+    class Event(LutronEvent):
+        """Output events that can be generated."""
+        TEMP_CURRENT_F = 1
+        TEMP_SETPOINTS_F = 2
+        OPERATING_MODE = 3
+        FAN_MODE = 4
+        ECO_MODE = 5
+        ECO_OFFSET = 6
+        SCHEDULE_STATUS = 7
+        SENSOR_STATUS = 8
+        SCHEDULE_EVENT = 9
+        SCHEDULE_DAY_ASSIGNMENT = 10
+        SYSTEM_MODE = 11
+        TEMP_SETPOINTS_F_NO_ECO = 12
+        EMERGENCY_HEAT_AVAILABLE = 13
+        CALL_STATUS = 14
+        TEMP_CURRENT_C = 15
+        TEMP_SETPOINTS_C = 16
+        TEMP_SETPOINTS_C_NO_ECO = 17
+        SINGLE_SETPOINT_F = 18
+        SINGLE_SETPOINT_C = 19
+        FAN_STATUS = 20
+
+    def __init__(
+        self,
+        lutron: Lutron,
+        name: str,
+        integration_id: int,
+        uuid: str,
+        temp_units: int,
+        avail_op_modes: str,
+        avail_fan_modes: str,
+        avail_misc_features: str,
+        min_temp_cool: str,
+        max_temp_cool: str,
+        min_temp_heat: str,
+        max_temp_heat: str,
+        heat_cool_delta: str,
+    ) -> None:
+        """Initializes the HVAC controller."""
+        super(HVAC, self).__init__(lutron, name, uuid)
+        self._query_waiters = _RequestHelper()
+        self._integration_id = integration_id
+        self._lutron.register_id(HVAC._CMD_TYPE, self)
+        self._temp_units = "F" if temp_units == 1 else "C"
+        self._heat_cool_delta = heat_cool_delta if heat_cool_delta else 3
+        self._operating_modes = [
+          '_'.join(item.strip().split()).upper()
+          for item in avail_op_modes.split(',')
+          if item.strip()
+        ]
+        self._fan_modes = [
+          '_'.join(item.strip().split()).upper()
+          for item in avail_fan_modes.split(',')
+          if item.strip()
+        ]
+        self._avail_misc_features = [
+          '_'.join(item.strip().split()).upper()
+          for item in avail_misc_features.split(',')
+          if item.strip()
+        ]
+        self._eco_mode = False
+        self._eco_offset: float = 0.0
+        self._min_temp_cool = min_temp_cool
+        self._max_temp_cool = max_temp_cool
+        self._min_temp_heat = min_temp_heat
+        self._max_temp_heat = max_temp_heat
+        self._call_status = HVAC.CallStatus.OFF.name
+        self._schedule_status = HVAC.ScheduleStatus.SCHEDULE_UNAVAILABLE.name
+        self._current_fan = HVAC.FanModes.NO_FAN.name
+        self._current_mode = HVAC.OperatingModes.OFF.name
+        self._sensor_status = ''
+        self._system_mode = ''
+        self._emergency_heat_available = False
+        self._schedule_events: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        self._schedule_day_assignments: Dict[int, int] = {}
+        self._current_temp_c = 0.0
+        self._current_temp_f: float = 0
+        self._setpoint_cool_c = 0.0
+        self._setpoint_heat_c = 0.0
+        self._setpoint_cool_f: float = 0
+        self._setpoint_heat_f: float = 0
+        self._setpoint_cool_f_no_eco: float = 0.0
+        self._setpoint_heat_f_no_eco: float = 0.0
+        self._setpoint_cool_c_no_eco: float = 0.0
+        self._setpoint_heat_c_no_eco: float = 0.0
+        self._single_setpoint_f: float = 0.0
+        self._negative_drift_f: float = 0.0
+        self._positive_drift_f: float = 0.0
+        self._single_setpoint_c: float = 0.0
+        self._negative_drift_c: float = 0.0
+        self._positive_drift_c: float = 0.0
+        self._fan_status: int = 0
+
+    def __str__(self) -> str:
+        """Returns a pretty-printed string for this object."""
+        return 'HVAC name: "%s" id: %d' % (self._name, self._integration_id)
+
+    def __repr__(self) -> str:
+        """Returns a stringified representation of this object."""
+        return str({'name': self._name, 'id': self._integration_id})
+
+    @property
+    def id(self) -> int:
+        """The integration id"""
+        return self._integration_id
+
+    @property
+    def avail_misc_features(self) -> List[str]:
+        """The available miscellaneous features"""
+        return self._avail_misc_features
+
+    @property
+    def avail_operating_modes(self) -> List[str]:
+        """The operating modes available on this device"""
+        return self._operating_modes
+
+    @property
+    def avail_fan_modes(self) -> List[str]:
+        """The fan modes available on this device"""
+        return self._fan_modes
+
+    @property
+    def temp_units(self) -> str:
+        """The temperature units used by this device, 'F' or 'C'"""
+        return self._temp_units
+
+    @property
+    def min_temp_cool(self) -> str:
+        """The minimum cool setpoint, as reported by the device"""
+        return self._min_temp_cool
+
+    @property
+    def max_temp_cool(self) -> str:
+        """The maximum cool setpoint, as reported by the device"""
+        return self._max_temp_cool
+
+    @property
+    def min_temp_heat(self) -> str:
+        """The minimum heat setpoint, as reported by the device"""
+        return self._min_temp_heat
+
+    @property
+    def max_temp_heat(self) -> str:
+        """The maximum heat setpoint, as reported by the device"""
+        return self._max_temp_heat
+    
+    @property
+    def heat_cool_delta(self) -> Union[str, int]:
+        """The required delta between heat and cool setpoints"""
+        return self._heat_cool_delta
+
+    def handle_update(self, args: List[str]) -> bool:
+        """Handles an event update for this object, e.g. temp level change."""
+        _LOGGER.debug("HVAC handle_update %d -- "
+          "%s" % (self._integration_id, args))
+
+        def _u_current_temp_f(temp: str) -> bool:
+            """Handles current temp interaction"""
+            if self._current_temp_f != float(temp):
+              self._current_temp_f = float(temp)
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.TEMP_CURRENT_F, 
+                {'current_temp_f': self._current_temp_f}
+              )
+              return True
+            return False
+        
+        def _u_current_temp_c(temp: str) -> bool:
+            """Handles current temp interaction"""
+            if self._current_temp_c != float(temp):
+              self._current_temp_c = float(temp)
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.TEMP_CURRENT_C, 
+                {'current_temp_c': self._current_temp_c}
+              )
+              return True
+            return False
+
+        def _u_setpoints_f(heat: str, cool: str) -> bool:
+            """Handles setpoint interaction"""
+            notify = False
+            if self._setpoint_cool_f != float(cool):
+              self._setpoint_cool_f = float(cool)
+              notify = True
+            if self._setpoint_heat_f != float(heat):
+              self._setpoint_heat_f = float(heat)
+              notify = True
+            if notify:
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.TEMP_SETPOINTS_F, 
+                {'setpoint_heat_f': self._setpoint_heat_f,
+                 'setpoint_cool_f': self._setpoint_cool_f}
+              )
+              return True
+            return False
+        
+        def _u_setpoints_c(heat: str, cool: str) -> bool:
+            """Handles setpoint interaction"""
+            notify = False
+            if self._setpoint_cool_c != float(cool):
+              self._setpoint_cool_c = float(cool)
+              notify = True
+            if self._setpoint_heat_c != float(heat):
+              self._setpoint_heat_c = float(heat)
+              notify = True
+            if notify:
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.TEMP_SETPOINTS_C, 
+                {'setpoint_heat_c': self._setpoint_heat_c,
+                 'setpoint_cool_c': self._setpoint_cool_c}
+              )
+              return True
+            return False
+
+        def _u_operating_mode(mode: str) -> bool:
+            """Handles operating mode interaction"""
+            if self._current_mode != HVAC.OperatingModes(int(mode)).name:
+              self._current_mode = HVAC.OperatingModes(int(mode)).name
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.OPERATING_MODE, 
+                {'current_mode': self._current_mode}
+              )
+              return True
+            return False
+
+        def _u_fan_mode(mode: str) -> bool:
+            """Handles fan mode interaction"""
+            if self._current_fan != HVAC.FanModes(int(mode)).name:
+              self._current_fan = HVAC.FanModes(int(mode)).name
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.FAN_MODE, 
+                {'current_fan': self._current_fan}
+              )
+              return True
+            return False
+
+        def _u_call_status(mode: str) -> bool:
+            """Handles call status"""
+            if self._call_status != HVAC.CallStatus(int(mode)).name:
+              self._call_status = HVAC.CallStatus(int(mode)).name
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.CALL_STATUS, 
+                {'call_status': self._call_status}
+              )
+              return True
+            return False
+        
+        def _u_schedule_status(mode: str) -> bool:
+            """Handles schedule status"""
+            if self._schedule_status != HVAC.ScheduleStatus(int(mode)).name:
+              self._schedule_status = HVAC.ScheduleStatus(int(mode)).name
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SCHEDULE_STATUS, 
+                {'schedule_status': self._schedule_status}
+              )
+              return True
+            return False
+
+        def _u_eco_mode(mode: str) -> bool:
+            """Handles eco mode status"""
+            mode_num = int(mode)-1
+            if self._eco_mode != bool(mode_num):
+              self._eco_mode = bool(mode_num)
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.ECO_MODE, 
+                {'eco_mode': self._eco_mode}
+              )
+              return True
+            return False
+
+        def _u_eco_offset(offset: str) -> bool:
+            """Handles eco offset"""
+            if self._eco_offset != float(offset):
+              self._eco_offset = float(offset)
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.ECO_OFFSET,
+                {'eco_offset': self._eco_offset}
+              )
+              return True
+            return False
+
+        def _u_sensor_status(status: str) -> bool:
+            """Handles temperature sensor connection status"""
+            if self._sensor_status != HVAC.SensorStatus(int(status)).name:
+              self._sensor_status = HVAC.SensorStatus(int(status)).name
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SENSOR_STATUS,
+                {'sensor_status': self._sensor_status}
+              )
+              return True
+            return False
+
+        def _u_system_mode(mode: str) -> bool:
+            """Handles system mode"""
+            if self._system_mode != HVAC.SystemMode(int(mode)).name:
+              self._system_mode = HVAC.SystemMode(int(mode)).name
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SYSTEM_MODE,
+                {'system_mode': self._system_mode}
+              )
+              return True
+            return False
+
+        def _u_emergency_heat(available: str) -> bool:
+            """Handles emergency heat availability"""
+            available_bool = bool(int(available) - 1)
+            if self._emergency_heat_available != available_bool:
+              self._emergency_heat_available = available_bool
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.EMERGENCY_HEAT_AVAILABLE,
+                {'emergency_heat_available': self._emergency_heat_available}
+              )
+              return True
+            return False
+
+        def _u_setpoints_f_no_eco(heat: str, cool: str) -> bool:
+            """Handles setpoint interaction, no eco offset applied"""
+            notify = False
+            if self._setpoint_cool_f_no_eco != float(cool):
+              self._setpoint_cool_f_no_eco = float(cool)
+              notify = True
+            if self._setpoint_heat_f_no_eco != float(heat):
+              self._setpoint_heat_f_no_eco = float(heat)
+              notify = True
+            if notify:
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.TEMP_SETPOINTS_F_NO_ECO,
+                {'setpoint_heat_f_no_eco': self._setpoint_heat_f_no_eco,
+                 'setpoint_cool_f_no_eco': self._setpoint_cool_f_no_eco}
+              )
+              return True
+            return False
+
+        def _u_setpoints_c_no_eco(heat: str, cool: str) -> bool:
+            """Handles setpoint interaction, no eco offset applied"""
+            notify = False
+            if self._setpoint_cool_c_no_eco != float(cool):
+              self._setpoint_cool_c_no_eco = float(cool)
+              notify = True
+            if self._setpoint_heat_c_no_eco != float(heat):
+              self._setpoint_heat_c_no_eco = float(heat)
+              notify = True
+            if notify:
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.TEMP_SETPOINTS_C_NO_ECO,
+                {'setpoint_heat_c_no_eco': self._setpoint_heat_c_no_eco,
+                 'setpoint_cool_c_no_eco': self._setpoint_cool_c_no_eco}
+              )
+              return True
+            return False
+
+        def _u_single_setpoint_f(setpoint: str, neg_drift: str,
+                                  pos_drift: str) -> bool:
+            """Handles single setpoint and drifts, Fahrenheit"""
+            if (self._single_setpoint_f != float(setpoint)
+                    or self._negative_drift_f != float(neg_drift)
+                    or self._positive_drift_f != float(pos_drift)):
+              self._single_setpoint_f = float(setpoint)
+              self._negative_drift_f = float(neg_drift)
+              self._positive_drift_f = float(pos_drift)
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SINGLE_SETPOINT_F,
+                {'single_setpoint_f': self._single_setpoint_f,
+                 'negative_drift_f': self._negative_drift_f,
+                 'positive_drift_f': self._positive_drift_f}
+              )
+              return True
+            return False
+
+        def _u_single_setpoint_c(setpoint: str, neg_drift: str,
+                                  pos_drift: str) -> bool:
+            """Handles single setpoint and drifts, Celsius"""
+            if (self._single_setpoint_c != float(setpoint)
+                    or self._negative_drift_c != float(neg_drift)
+                    or self._positive_drift_c != float(pos_drift)):
+              self._single_setpoint_c = float(setpoint)
+              self._negative_drift_c = float(neg_drift)
+              self._positive_drift_c = float(pos_drift)
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SINGLE_SETPOINT_C,
+                {'single_setpoint_c': self._single_setpoint_c,
+                 'negative_drift_c': self._negative_drift_c,
+                 'positive_drift_c': self._positive_drift_c}
+              )
+              return True
+            return False
+
+        def _u_schedule_event(schedule: str, event: str, hh: str, mm: str,
+                               spc: str, sph: str) -> bool:
+            """Handles schedule event details: start time and setpoints.
+
+            Parameter order per the repeater: (Schedule#, Event#, HH, MM, SPC,
+            SPH) -- cool setpoint precedes heat setpoint.
+            """
+            key = (int(schedule), int(event))
+            entry = {'hour': int(hh), 'minute': int(mm),
+                     'setpoint_cool': float(spc), 'setpoint_heat': float(sph)}
+            if self._schedule_events.get(key) != entry:
+              self._schedule_events[key] = entry
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SCHEDULE_EVENT,
+                {'schedule': key[0], 'event': key[1], **entry}
+              )
+              return True
+            return False
+
+        def _u_schedule_day_assignment(schedule: str, bitmap: str) -> bool:
+            """Handles schedule day assignment bitmap (Sunday=bit0..Saturday=bit6)"""
+            sched = int(schedule)
+            days = int(bitmap)
+            if self._schedule_day_assignments.get(sched) != days:
+              self._schedule_day_assignments[sched] = days
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.SCHEDULE_DAY_ASSIGNMENT,
+                {'schedule': sched, 'bitmap': days}
+              )
+              return True
+            return False
+
+        def _u_fan_status(status: str) -> bool:
+            """Handles the raw fan status (action 20). Its value semantics are
+            undocumented (hardware observed reporting 0), so the raw number is
+            cached and dispatched as-is."""
+            value = int(status)
+            if self._fan_status != value:
+              self._fan_status = value
+              self._query_waiters.notify()
+              self._dispatch_event(
+                HVAC.Event.FAN_STATUS,
+                {'fan_status': self._fan_status}
+              )
+              return True
+            return False
+
+        try:
+          event = HVAC.Event(int(args[0]))
+        except ValueError:
+          _LOGGER.warning(
+            'Lutron HVAC Action Number %s is not implemented',
+            args[0]
+          )
+          return False  
+
+        handler_functions: Dict[HVAC.Event, Callable[..., bool]] = {
+          HVAC.Event.TEMP_CURRENT_F: _u_current_temp_f,
+          HVAC.Event.TEMP_SETPOINTS_F: _u_setpoints_f,
+          HVAC.Event.OPERATING_MODE: _u_operating_mode,
+          HVAC.Event.FAN_MODE: _u_fan_mode,
+          HVAC.Event.CALL_STATUS: _u_call_status,
+          HVAC.Event.TEMP_CURRENT_C: _u_current_temp_c,
+          HVAC.Event.TEMP_SETPOINTS_C: _u_setpoints_c,
+          HVAC.Event.SCHEDULE_STATUS: _u_schedule_status,
+          HVAC.Event.ECO_MODE: _u_eco_mode,
+          HVAC.Event.ECO_OFFSET: _u_eco_offset,
+          HVAC.Event.SENSOR_STATUS: _u_sensor_status,
+          HVAC.Event.SYSTEM_MODE: _u_system_mode,
+          HVAC.Event.EMERGENCY_HEAT_AVAILABLE: _u_emergency_heat,
+          HVAC.Event.TEMP_SETPOINTS_F_NO_ECO: _u_setpoints_f_no_eco,
+          HVAC.Event.TEMP_SETPOINTS_C_NO_ECO: _u_setpoints_c_no_eco,
+          HVAC.Event.SINGLE_SETPOINT_F: _u_single_setpoint_f,
+          HVAC.Event.SINGLE_SETPOINT_C: _u_single_setpoint_c,
+          HVAC.Event.SCHEDULE_EVENT: _u_schedule_event,
+          HVAC.Event.SCHEDULE_DAY_ASSIGNMENT: _u_schedule_day_assignment,
+          HVAC.Event.FAN_STATUS: _u_fan_status,
+        }
+        if event in handler_functions:
+            handler = handler_functions[event]
+            try:
+              handler(*args[1:])
+            except Exception:
+              # An unexpected parameter format or undocumented enum value from
+              # the controller must not tear down the reader thread.
+              _LOGGER.exception(
+                "Error handling HVAC action %s for integration %d",
+                args[0], self._integration_id)
+              return False
+            # Wake any waiter regardless of whether the handler considered the
+            # value changed: the handlers only notify on change, but a query
+            # waiter must be released by every response so the caller's
+            # blocking getter can proceed (and, if the value is unchanged,
+            # time out and re-arm future queries).
+            self._query_waiters.notify()
+
+        return True
+
+    def last_setpoint_cool_f(self) -> float:
+      """Returns last cached value of the temp level, no query performed."""
+      return self._setpoint_cool_f
+
+    def last_setpoint_heat_f(self) -> float:
+      """Returns last cached value of the temp level, no query performed."""
+      return self._setpoint_heat_f
+    
+    def __do_query_setpoint_f(self) -> None:
+      """Helper to perform the actual query the current temp level of the
+      thermostat."""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, self._integration_id,
+              str(HVAC.Event.TEMP_SETPOINTS_F.value))
+
+    @property
+    def setpoint_cool_f(self) -> float:
+      """Returns the current temp level by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoint_f)
+      ev.wait(1.0)
+      return self._setpoint_cool_f
+    
+    @setpoint_cool_f.setter
+    def setpoint_cool_f(self, new_setpoint: float) -> None:
+      """Sets the new temp level."""
+      if self._setpoint_cool_f == new_setpoint:
+        return
+      self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_F.value), 
+        _setpoint_param(self._setpoint_heat_f), str(new_setpoint))
+      self._setpoint_cool_f = new_setpoint
+
+    @property
+    def setpoint_heat_f(self) -> float:
+      """Returns the current temp level by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoint_f)
+      ev.wait(1.0)
+      return self._setpoint_heat_f
+  
+    @setpoint_heat_f.setter
+    def setpoint_heat_f(self, new_setpoint: float) -> None:
+      """Sets the new temp level."""
+      if self._setpoint_heat_f == new_setpoint:
+        return
+      self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_F.value), 
+        str(new_setpoint), _setpoint_param(self._setpoint_cool_f))
+      self._setpoint_heat_f = new_setpoint
+
+    def last_setpoint_cool_c(self) -> float:
+      """Returns last cached value of the temp level, no query performed."""
+      return self._setpoint_cool_c
+    
+    def last_setpoint_heat_c(self) -> float:
+      """Returns last cached value of the temp level, no query performed."""
+      return self._setpoint_heat_c
+    
+    def __do_query_setpoint_c(self) -> None:
+      """Helper to perform the actual query the current temp level of the
+      thermostat. For pure on/off loads the result is either 0.0 or 100.0."""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, self._integration_id,
+              str(HVAC.Event.TEMP_SETPOINTS_C.value))
+
+    @property
+    def setpoint_cool_c(self) -> float:
+      """Returns the current temp level by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoint_c)
+      ev.wait(1.0)
+      return self._setpoint_cool_c
+    
+    @setpoint_cool_c.setter
+    def setpoint_cool_c(self, new_setpoint: float) -> None:
+      """Sets the new temp level."""
+      if self._setpoint_cool_c == new_setpoint:
+        return
+      self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_C.value), 
+        _setpoint_param(self._setpoint_heat_c), str(new_setpoint))
+      self._setpoint_cool_c = new_setpoint
+
+    @property
+    def setpoint_heat_c(self) -> float:
+      """Returns the current temp level by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoint_c)
+      ev.wait(1.0)
+      return self._setpoint_heat_c
+  
+    @setpoint_heat_c.setter
+    def setpoint_heat_c(self, new_setpoint: float) -> None:
+      """Sets the new temp level."""
+      if self._setpoint_heat_c == new_setpoint:
+        return
+      self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_C.value), 
+        str(new_setpoint), _setpoint_param(self._setpoint_cool_c))
+      self._setpoint_heat_c = new_setpoint
+
+    def __do_query_current_temp(self) -> None:
+        """Helper to perform the actual query the current temp level."""
+        self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+          self._integration_id, HVAC.Event.TEMP_CURRENT_F.value)
+        self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+          self._integration_id, HVAC.Event.TEMP_CURRENT_C.value)
+
+    def last_temp_f(self) -> float:
+        """Returns last cached value of the temp level, no query performed."""
+        return self._current_temp_f
+    
+    def last_temp_c(self) -> float:
+        """Returns last cached value of the temp level, no query performed."""
+        return self._current_temp_c
+
+    @property
+    def current_temp_f(self) -> float:
+        """Returns the current temp level by querying the repeater."""
+        ev = self._query_waiters.request(self.__do_query_current_temp)
+        ev.wait(1.0)
+        return self._current_temp_f
+    
+    @property
+    def current_temp_c(self) -> float:
+        """Returns the current temp level by querying the repeater."""
+        ev = self._query_waiters.request(self.__do_query_current_temp)
+        ev.wait(1.0)
+        return self._current_temp_c
+
+    def __query_call_status(self) -> None:
+        """Helper to perform actual query for call status of thermostat."""
+        self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+          self._integration_id, HVAC.Event.CALL_STATUS.value)
+    
+    def last_status(self) -> str:
+        """Returns last cached value of status, no query is performed."""
+        return self._call_status
+
+    @property
+    def call_status(self) -> str:
+        """Returns the current status by querying the remote controller."""
+        ev = self._query_waiters.request(self.__query_call_status)
+        ev.wait(1.0)
+        return self._call_status
+
+    def __do_query_current_mode(self) -> None:
+        """Helper to perform the actual query of the current mode"""
+        self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+          self._integration_id, HVAC.Event.OPERATING_MODE.value)
+
+    def last_mode(self) -> str:
+        """Returns last cached value of operating mode, no query performed."""
+        return self._current_mode
+
+    @property
+    def current_mode(self) -> str:
+        """Returns the operating mode by querying the remote controller."""
+        ev = self._query_waiters.request(self.__do_query_current_mode)
+        ev.wait(1.0)
+        return self._current_mode
+
+    @current_mode.setter
+    def current_mode(self, new_mode: str) -> None:
+        """Sets the new operating mode."""
+        if self._current_mode == new_mode:
+            return
+        mode = HVAC.OperatingModes[new_mode].value
+        self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+          self._integration_id, str(HVAC.Event.OPERATING_MODE.value), mode)
+        self._current_mode = new_mode
+
+    def __do_query_current_eco_mode(self) -> None:
+        """Helper to perform the actual query of the current eco mode"""
+        self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+          self._integration_id, HVAC.Event.ECO_MODE.value)
+
+    def last_eco_mode(self) -> bool:
+        """Returns last cached value of the eco mode, no query performed."""
+        return self._eco_mode
+
+    @property
+    def eco_mode(self) -> bool:
+        """Returns the eco mode by querying the remote controller."""
+        ev = self._query_waiters.request(self.__do_query_current_eco_mode)
+        ev.wait(1.0)
+        return self._eco_mode
+
+    @eco_mode.setter
+    def eco_mode(self, new_mode: bool) -> None:
+        """Sets the new eco mode."""
+        if self._eco_mode == new_mode:
+            return
+        self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+          self._integration_id, str(HVAC.Event.ECO_MODE.value), 
+          str(int(new_mode)+1))
+        self._eco_mode = new_mode
+
+    def __do_query_current_fan(self) -> None:
+        """Helper to perform the actual query of the fan mode"""
+        self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+          self._integration_id, HVAC.Event.FAN_MODE.value)
+
+    def last_fan_mode(self) -> str:
+        """Returns last cached fan mode, no query is performed."""
+        return self._current_fan
+
+    @property
+    def current_fan(self) -> str:
+        """Returns the current fan mode by querying the remote controller."""
+        ev = self._query_waiters.request(self.__do_query_current_fan)
+        ev.wait(1.0)
+        return self._current_fan
+
+    @current_fan.setter
+    def current_fan(self, new_mode: str) -> None:
+        """Sets the new fan mode."""
+        if self._current_fan == new_mode:
+            return
+        mode = HVAC.FanModes[new_mode].value
+        self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+          self._integration_id, str(HVAC.Event.FAN_MODE.value), mode)
+        self._current_fan = new_mode
+
+    def last_sch_stat(self) -> str:
+      """Returns last cached value of the schedule, no query performed."""
+      return self._schedule_status
+  
+    def __do_query_sch_stat(self) -> None:
+      """Helper to perform the actual query of the schedule"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, HVAC.Event.SCHEDULE_STATUS.value)
+      
+    @property
+    def schedule_status(self) -> str:
+      """Returns current schedule status by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_sch_stat)
+      ev.wait(1.0)
+      return self._schedule_status
+    
+    @schedule_status.setter
+    def schedule_status(self, new_mode: str) -> None:
+      """Set the schedule status"""
+      if self._schedule_status == new_mode:
+        return
+      mode = HVAC.ScheduleStatus[new_mode].value
+      self._lutron.send(Lutron.OP_EXECUTE, HVAC._CMD_TYPE, 
+        self._integration_id, HVAC.Event.SCHEDULE_STATUS.value, mode)
+      self._schedule_status = new_mode
+
+    def last_eco_offset(self) -> float:
+      """Returns last cached value of the eco offset, no query performed."""
+      return self._eco_offset
+
+    def __do_query_eco_offset(self) -> None:
+      """Helper to perform the actual query of the eco offset"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.ECO_OFFSET.value))
+
+    @property
+    def eco_offset(self) -> float:
+      """Returns the eco offset by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_eco_offset)
+      ev.wait(1.0)
+      return self._eco_offset
+
+    def last_sensor_status(self) -> str:
+      """Returns last cached value of the temperature sensor connection
+      status, no query performed."""
+      return self._sensor_status
+
+    def __do_query_sensor_status(self) -> None:
+      """Helper to perform the actual query of the sensor connection status"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.SENSOR_STATUS.value))
+
+    @property
+    def sensor_status(self) -> str:
+      """Returns the temperature sensor connection status by querying the
+      remote controller."""
+      ev = self._query_waiters.request(self.__do_query_sensor_status)
+      ev.wait(1.0)
+      return self._sensor_status
+
+    def last_system_mode(self) -> str:
+      """Returns last cached value of the system mode, no query performed."""
+      return self._system_mode
+
+    def __do_query_system_mode(self) -> None:
+      """Helper to perform the actual query of the system mode"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.SYSTEM_MODE.value))
+
+    @property
+    def system_mode(self) -> str:
+      """Returns the system mode by querying the remote controller."""
+      ev = self._query_waiters.request(self.__do_query_system_mode)
+      ev.wait(1.0)
+      return self._system_mode
+
+    def last_emergency_heat_available(self) -> bool:
+      """Returns last cached value of the emergency heat availability, no
+      query performed."""
+      return self._emergency_heat_available
+
+    def __do_query_emergency_heat(self) -> None:
+      """Helper to perform the actual query of the emergency heat availability"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.EMERGENCY_HEAT_AVAILABLE.value))
+
+    @property
+    def emergency_heat_available(self) -> bool:
+      """Returns the emergency heat availability by querying the remote
+      controller."""
+      ev = self._query_waiters.request(self.__do_query_emergency_heat)
+      ev.wait(1.0)
+      return self._emergency_heat_available
+
+    def last_setpoint_heat_f_no_eco(self) -> float:
+      """Returns last cached value of the heat setpoint without eco offset,
+      no query performed."""
+      return self._setpoint_heat_f_no_eco
+
+    def last_setpoint_cool_f_no_eco(self) -> float:
+      """Returns last cached value of the cool setpoint without eco offset,
+      no query performed."""
+      return self._setpoint_cool_f_no_eco
+
+    def __do_query_setpoints_f_no_eco(self) -> None:
+      """Helper to perform the actual query of the heat/cool setpoints in
+      Fahrenheit, without eco offset applied"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_F_NO_ECO.value))
+
+    @property
+    def setpoint_heat_f_no_eco(self) -> float:
+      """Returns the heat setpoint (without eco offset) by querying the
+      remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoints_f_no_eco)
+      ev.wait(1.0)
+      return self._setpoint_heat_f_no_eco
+
+    @property
+    def setpoint_cool_f_no_eco(self) -> float:
+      """Returns the cool setpoint (without eco offset) by querying the
+      remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoints_f_no_eco)
+      ev.wait(1.0)
+      return self._setpoint_cool_f_no_eco
+
+    def last_setpoint_heat_c_no_eco(self) -> float:
+      """Returns last cached value of the heat setpoint without eco offset,
+      no query performed."""
+      return self._setpoint_heat_c_no_eco
+
+    def last_setpoint_cool_c_no_eco(self) -> float:
+      """Returns last cached value of the cool setpoint without eco offset,
+      no query performed."""
+      return self._setpoint_cool_c_no_eco
+
+    def __do_query_setpoints_c_no_eco(self) -> None:
+      """Helper to perform the actual query of the heat/cool setpoints in
+      Celsius, without eco offset applied"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.TEMP_SETPOINTS_C_NO_ECO.value))
+
+    @property
+    def setpoint_heat_c_no_eco(self) -> float:
+      """Returns the heat setpoint (without eco offset) by querying the
+      remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoints_c_no_eco)
+      ev.wait(1.0)
+      return self._setpoint_heat_c_no_eco
+
+    @property
+    def setpoint_cool_c_no_eco(self) -> float:
+      """Returns the cool setpoint (without eco offset) by querying the
+      remote controller."""
+      ev = self._query_waiters.request(self.__do_query_setpoints_c_no_eco)
+      ev.wait(1.0)
+      return self._setpoint_cool_c_no_eco
+
+    def last_schedule_event(self, schedule: int, event: int) -> Optional[Dict[str, Any]]:
+      """Returns last cached value of the schedule event, no query performed."""
+      return self._schedule_events.get((schedule, event))
+
+    def __do_query_schedule_event(self, schedule: int, event: int) -> None:
+      """Helper to perform the actual query of a schedule event"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.SCHEDULE_EVENT.value),
+        str(schedule), str(event))
+
+    def get_schedule_event(self, schedule: int, event: int) -> Optional[Dict[str, Any]]:
+      """Returns the schedule event details by querying the remote controller."""
+      ev = self._query_waiters.request(
+        lambda: self.__do_query_schedule_event(schedule, event))
+      ev.wait(1.0)
+      return self._schedule_events.get((schedule, event))
+
+    def last_schedule_day_assignment(self, schedule: int) -> Optional[int]:
+      """Returns last cached value of the schedule day assignment bitmap, no
+      query performed."""
+      return self._schedule_day_assignments.get(schedule)
+
+    def __do_query_schedule_day_assignment(self, schedule: int) -> None:
+      """Helper to perform the actual query of a schedule day assignment"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE, 
+        self._integration_id, str(HVAC.Event.SCHEDULE_DAY_ASSIGNMENT.value),
+        str(schedule))
+
+    def get_schedule_day_assignment(self, schedule: int) -> Optional[int]:
+      """Returns the schedule day assignment bitmap (Sunday=bit0..Saturday=bit6)
+      by querying the remote controller."""
+      ev = self._query_waiters.request(
+        lambda: self.__do_query_schedule_day_assignment(schedule))
+      ev.wait(1.0)
+      return self._schedule_day_assignments.get(schedule)
+
+    def last_fan_status(self) -> int:
+      """Returns last cached value of the raw fan status, no query performed."""
+      return self._fan_status
+
+    def __do_query_fan_status(self) -> None:
+      """Helper to perform the actual query of the fan status"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE,
+        self._integration_id, str(HVAC.Event.FAN_STATUS.value))
+
+    @property
+    def fan_status(self) -> int:
+      """Returns the raw fan status by querying the remote controller. Value
+      semantics are undocumented; see last_fan_status()."""
+      ev = self._query_waiters.request(self.__do_query_fan_status)
+      ev.wait(1.0)
+      return self._fan_status
+
+    def last_single_setpoint_f(self) -> float:
+      """Returns last cached value of the single setpoint (Fahrenheit), no
+      query performed."""
+      return self._single_setpoint_f
+
+    def last_negative_drift_f(self) -> float:
+      """Returns last cached value of the negative drift (Fahrenheit), no
+      query performed."""
+      return self._negative_drift_f
+
+    def last_positive_drift_f(self) -> float:
+      """Returns last cached value of the positive drift (Fahrenheit), no
+      query performed."""
+      return self._positive_drift_f
+
+    def __do_query_single_setpoint_f(self) -> None:
+      """Helper to perform the actual query of the single setpoint and drifts
+      in Fahrenheit"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE,
+        self._integration_id, str(HVAC.Event.SINGLE_SETPOINT_F.value))
+
+    @property
+    def single_setpoint_f(self) -> float:
+      """Returns the single setpoint (Fahrenheit) by querying the remote
+      controller."""
+      ev = self._query_waiters.request(self.__do_query_single_setpoint_f)
+      ev.wait(1.0)
+      return self._single_setpoint_f
+
+    def last_single_setpoint_c(self) -> float:
+      """Returns last cached value of the single setpoint (Celsius), no
+      query performed."""
+      return self._single_setpoint_c
+
+    def last_negative_drift_c(self) -> float:
+      """Returns last cached value of the negative drift (Celsius), no
+      query performed."""
+      return self._negative_drift_c
+
+    def last_positive_drift_c(self) -> float:
+      """Returns last cached value of the positive drift (Celsius), no
+      query performed."""
+      return self._positive_drift_c
+
+    def __do_query_single_setpoint_c(self) -> None:
+      """Helper to perform the actual query of the single setpoint and drifts
+      in Celsius"""
+      self._lutron.send(Lutron.OP_QUERY, HVAC._CMD_TYPE,
+        self._integration_id, str(HVAC.Event.SINGLE_SETPOINT_C.value))
+
+    @property
+    def single_setpoint_c(self) -> float:
+      """Returns the single setpoint (Celsius) by querying the remote
+      controller."""
+      ev = self._query_waiters.request(self.__do_query_single_setpoint_c)
+      ev.wait(1.0)
+      return self._single_setpoint_c
 
 class Output(LutronEntity):
   """This is the output entity in Lutron universe. This generally refers to a
@@ -1510,7 +2643,6 @@ class PowerSource(Enum):
   UNKNOWN = 0
   BATTERY = 1
   EXTERNAL = 2
-
 
 class BatteryStatus(Enum):
   """Enum values representing battery state, reported by queries to
